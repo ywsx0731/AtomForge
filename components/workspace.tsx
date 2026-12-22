@@ -1,0 +1,547 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import type { ArtifactDTO, MessageDTO, ProjectDTO } from "@/lib/types";
+import { StreamParser } from "@/lib/parse";
+
+type Props = { projectId: string };
+
+type StreamState = {
+  plan: string;
+  code: string;
+  writingCode: boolean;
+  reasoningChars?: number;
+};
+
+// navigator.clipboard 仅在安全上下文（HTTPS / localhost）可用，
+// 局域网 IP 通过 HTTP 访问时需回退到 execCommand
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+}
+
+export default function Workspace({ projectId }: Props) {
+  const searchParams = useSearchParams();
+
+  const [project, setProject] = useState<ProjectDTO | null>(null);
+  const [msgs, setMsgs] = useState<MessageDTO[]>([]);
+  const [artifacts, setArtifacts] = useState<ArtifactDTO[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [stream, setStream] = useState<StreamState | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [input, setInput] = useState("");
+  const [tab, setTab] = useState<"preview" | "code">("preview");
+  const [previewVersion, setPreviewVersion] = useState<number | null>(null);
+  const [publishing, setPublishing] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const startedRef = useRef(false);
+  const chatEndRef = useRef<HTMLDivElement>(null);
+
+  const currentVersion = project?.currentVersion ?? null;
+
+  const refresh = useCallback(async () => {
+    const res = await fetch(`/api/projects/${projectId}`);
+    if (!res.ok) throw new Error("加载项目失败");
+    const data = (await res.json()) as {
+      project: ProjectDTO;
+      messages: MessageDTO[];
+      artifacts: ArtifactDTO[];
+    };
+    setProject(data.project);
+    setMsgs(data.messages);
+    setArtifacts(data.artifacts);
+    return data;
+  }, [projectId]);
+
+  // 初始加载 + 自动执行首条 prompt（从首页创建跳转过来）
+  useEffect(() => {
+    if (startedRef.current) return;
+    startedRef.current = true;
+    (async () => {
+      try {
+        const data = await refresh();
+        const prompt = searchParams.get("prompt");
+        if (prompt && data.messages.length === 0) {
+          await send(prompt);
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "加载失败");
+      } finally {
+        setLoading(false);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [msgs.length, stream?.plan, stream?.code]);
+
+  // 生成进行中检测：最后一条是用户消息且本地没有活跃流，
+  // 说明生成由刷新前的页面或其他标签页发起 —— 轮询等待结果，完成后自动展示
+  const generatingRemotely =
+    !stream && msgs.length > 0 && msgs[msgs.length - 1].role === "user";
+
+  useEffect(() => {
+    if (!generatingRemotely) return;
+    const timer = setInterval(async () => {
+      try {
+        const data = await refresh();
+        const last = data.messages[data.messages.length - 1];
+        if (last && last.role === "assistant") {
+          const v = latestArtifactVersion(data.artifacts);
+          setPreviewVersion(v ?? data.project.currentVersion ?? null);
+          setTab("preview");
+        }
+      } catch {
+        // 轮询失败忽略，下一轮重试
+      }
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [generatingRemotely, refresh]);
+
+  async function send(text: string) {
+    const content = text.trim();
+    if (!content || stream) return;
+    setInput("");
+    setError(null);
+    // 乐观插入用户消息
+    setMsgs((m) => [
+      ...m,
+      {
+        id: `tmp-${Date.now()}`,
+        projectId,
+        role: "user",
+        content,
+        artifactVersion: null,
+        createdAt: Math.floor(Date.now() / 1000),
+      },
+    ]);
+    setStream({ plan: "", code: "", writingCode: false });
+
+    const parser = new StreamParser();
+    try {
+      const res = await fetch(`/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId, message: content }),
+      });
+      if (!res.ok || !res.body) {
+        const data = (await res.json().catch(() => null)) as
+          | { error?: string }
+          | null;
+        throw new Error(data?.error ?? "请求失败");
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let failed: string | null = null;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split("\n\n");
+        buffer = events.pop() ?? "";
+        for (const evt of events) {
+          if (!evt.startsWith("data: ")) continue;
+          const payload = JSON.parse(evt.slice(6)) as {
+            type: "delta" | "reasoning" | "done" | "error";
+            text?: string;
+            chars?: number;
+            version?: number;
+            message?: string;
+          };
+          if (payload.type === "delta" && payload.text) {
+            const s = parser.push(payload.text);
+            setStream({ ...s, writingCode: parser.isWritingCode });
+          } else if (payload.type === "reasoning") {
+            // 推理模型思考中：展示思考进度
+            setStream((s) =>
+              s ? { ...s, reasoningChars: payload.chars ?? 0 } : s,
+            );
+          } else if (payload.type === "error") {
+            failed = payload.message ?? "生成失败";
+          }
+        }
+      }
+      if (failed) throw new Error(failed);
+
+      // 完成：刷新真实数据
+      const data = await refresh();
+      const v = latestArtifactVersion(data.artifacts);
+      setPreviewVersion(v ?? data.project.currentVersion ?? null);
+      setTab("preview");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "生成失败，请重试");
+      await refresh().catch(() => {});
+    } finally {
+      setStream(null);
+    }
+  }
+
+  async function rollback(version: number) {
+    if (!project) return;
+    await fetch(`/api/projects/${projectId}/rollback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version }),
+    });
+    await refresh();
+    setPreviewVersion(version);
+    setTab("preview");
+  }
+
+  async function publish() {
+    if (!project || publishing) return;
+    setPublishing(true);
+    try {
+      const res = await fetch(`/api/projects/${projectId}/publish`, {
+        method: "POST",
+      });
+      const data = (await res.json()) as { slug?: string; error?: string };
+      if (!res.ok || !data.slug) throw new Error(data.error ?? "发布失败");
+      await refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "发布失败");
+    } finally {
+      setPublishing(false);
+    }
+  }
+
+  const shownVersion = previewVersion ?? currentVersion;
+  const shownArtifact = artifacts.find((a) => a.version === shownVersion);
+
+  if (loading) {
+    return (
+      <div className="flex h-screen items-center justify-center text-sm text-neutral-500">
+        加载中…
+      </div>
+    );
+  }
+  if (!project) {
+    return (
+      <div className="flex h-screen flex-col items-center justify-center gap-4 text-sm text-neutral-500">
+        项目不存在
+        <Link href="/" className="text-violet-400 hover:underline">
+          返回首页
+        </Link>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-screen flex-col">
+      {/* 顶栏 */}
+      <header className="flex items-center gap-3 border-b px-4 py-2.5">
+        <Link
+          href="/"
+          className="flex items-center gap-2 text-sm font-semibold text-neutral-200 hover:text-white"
+        >
+          <span className="text-base">⚛</span> AtomForge
+        </Link>
+        <span className="text-neutral-600">/</span>
+        <h1 className="max-w-[30vw] truncate text-sm text-neutral-300">
+          {project.name}
+        </h1>
+        <div className="ml-auto flex items-center gap-2">
+          {project.publishedSlug && (
+            <div className="flex items-center gap-1 rounded-lg border bg-surface px-2 py-1 text-xs text-neutral-300">
+              <span className="text-emerald-400">●</span>
+              <input
+                readOnly
+                value={`${typeof window !== "undefined" ? window.location.origin : ""}/p/${project.publishedSlug}`}
+                className="w-[210px] bg-transparent outline-none"
+                onFocus={(e) => e.target.select()}
+              />
+              <button
+                className="rounded px-1.5 py-0.5 hover:bg-white/10"
+                onClick={async () => {
+                  await copyText(
+                    `${window.location.origin}/p/${project.publishedSlug}`,
+                  );
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1500);
+                }}
+              >
+                {copied ? "已复制" : "复制"}
+              </button>
+            </div>
+          )}
+          <button
+            onClick={publish}
+            disabled={publishing || currentVersion == null}
+            className="rounded-lg bg-accent px-3.5 py-1.5 text-sm font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {project.publishedSlug ? "更新发布" : "发布"}
+          </button>
+        </div>
+      </header>
+
+      <div className="flex min-h-0 flex-1">
+        {/* 左：对话面板 */}
+        <section className="flex w-[420px] min-w-[360px] flex-col border-r">
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+            <IntroCard />
+            {msgs.map((m) =>
+              m.role === "user" ? (
+                <div key={m.id} className="flex justify-end">
+                  <div className="max-w-[85%] rounded-2xl rounded-br-sm bg-accent-soft px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap">
+                    {m.content}
+                  </div>
+                </div>
+              ) : (
+                <AgentMessage key={m.id} msg={m} />
+              ),
+            )}
+
+            {stream && (
+              <div className="space-y-2">
+                <AgentHeader
+                  label={
+                    stream.writingCode
+                      ? "正在编写代码…"
+                      : stream.plan
+                        ? "正在规划…"
+                        : stream.reasoningChars
+                          ? `深度思考中…（已思考 ${stream.reasoningChars.toLocaleString()} 字）`
+                          : "正在思考…"
+                  }
+                />
+                {!stream.writingCode && stream.plan && (
+                  <p className="text-sm leading-relaxed whitespace-pre-wrap text-neutral-300">
+                    {stream.plan}
+                  </p>
+                )}
+                {stream.writingCode && (
+                  <div className="rounded-xl border bg-surface p-3">
+                    <div className="mb-1.5 flex items-center gap-2 font-mono text-[11px] text-neutral-500">
+                      <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-violet-400" />
+                      index.html · {stream.code.split("\n").length} 行
+                    </div>
+                    <pre className="max-h-40 overflow-hidden font-mono text-[11px] leading-4 break-all whitespace-pre-wrap text-neutral-400">
+                      {stream.code.slice(-600) || "…"}
+                    </pre>
+                  </div>
+                )}
+                {!stream.plan && !stream.code && (
+                  <div className="flex gap-1 px-1">
+                    <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
+                    <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
+                    <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {generatingRemotely && (
+              <div className="space-y-2">
+                <AgentHeader label="正在生成中…（推理模型思考较慢，完成后自动显示）" />
+                <div className="flex gap-1 px-1">
+                  <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
+                  <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
+                  <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
+                </div>
+              </div>
+            )}
+
+            {error && (
+              <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-300">
+                {error}
+              </div>
+            )}
+            <div ref={chatEndRef} />
+          </div>
+
+          {/* 输入框 */}
+          <div className="border-t p-3">
+            <div className="rounded-xl border bg-surface p-2 transition focus-within:border-violet-500/60">
+              <textarea
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    send(input);
+                  }
+                }}
+                rows={2}
+                placeholder={
+                  currentVersion == null
+                    ? "描述你想创建的应用…"
+                    : "描述要修改的地方，继续迭代…"
+                }
+                className="max-h-32 w-full resize-none bg-transparent px-1.5 py-1 text-sm outline-none placeholder:text-neutral-600"
+                disabled={!!stream}
+              />
+              <div className="flex justify-end px-1 pt-1">
+                <button
+                  onClick={() => send(input)}
+                  disabled={!input.trim() || !!stream}
+                  className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {stream ? "生成中…" : currentVersion == null ? "生成应用" : "发送"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* 右：预览 / 代码 */}
+        <section className="flex min-w-0 flex-1 flex-col">
+          <div className="flex items-center gap-2 border-b px-3 py-2">
+            <TabBtn active={tab === "preview"} onClick={() => setTab("preview")}>
+              预览
+            </TabBtn>
+            <TabBtn active={tab === "code"} onClick={() => setTab("code")}>
+              代码
+            </TabBtn>
+
+            <div className="ml-auto flex items-center gap-1.5">
+              {artifacts.length > 0 && (
+                <span className="mr-1 text-[11px] text-neutral-600">版本</span>
+              )}
+              {[...artifacts].reverse().map((a) => {
+                const isCurrent = a.version === currentVersion;
+                return (
+                  <button
+                    key={a.version}
+                    onClick={() => setPreviewVersion(a.version)}
+                    title={isCurrent ? "当前版本" : "点击查看，可回滚"}
+                    className={`rounded-md px-2 py-1 font-mono text-[11px] transition ${
+                      shownVersion === a.version
+                        ? "bg-accent-soft text-violet-300"
+                        : "text-neutral-500 hover:bg-white/5"
+                    }`}
+                  >
+                    v{a.version}
+                    {isCurrent && (
+                      <span className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400 align-middle" />
+                    )}
+                  </button>
+                );
+              })}
+              {shownVersion != null &&
+                currentVersion != null &&
+                shownVersion !== currentVersion && (
+                  <button
+                    onClick={() => rollback(shownVersion)}
+                    className="ml-1 rounded-md border px-2 py-1 text-[11px] text-amber-300 hover:bg-white/5"
+                  >
+                    回滚到 v{shownVersion}
+                  </button>
+                )}
+            </div>
+          </div>
+
+          <div className="min-h-0 flex-1">
+            {tab === "preview" ? (
+              shownArtifact ? (
+                <iframe
+                  key={shownVersion}
+                  title="应用预览"
+                  srcDoc={shownArtifact.html}
+                  sandbox="allow-scripts allow-forms allow-modals allow-popups"
+                  className="h-full w-full bg-white"
+                />
+              ) : (
+                <EmptyPreview streaming={!!stream} />
+              )
+            ) : shownArtifact ? (
+              <pre className="h-full overflow-auto p-4 font-mono text-xs leading-5 text-neutral-300">
+                {shownArtifact.html}
+              </pre>
+            ) : (
+              <EmptyPreview streaming={!!stream} />
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function latestArtifactVersion(arts: ArtifactDTO[]): number | null {
+  return arts.length ? Math.max(...arts.map((a) => a.version)) : null;
+}
+
+function IntroCard() {
+  return (
+    <div className="rounded-xl border border-dashed px-3.5 py-3 text-xs leading-relaxed text-neutral-500">
+      <span className="font-medium text-neutral-400">如何使用：</span>
+      描述你想做的应用，智能体会先给出实现计划，再自动生成可运行的单文件
+      Web 应用。生成后可以继续对话迭代，或切换版本、一键发布分享。
+    </div>
+  );
+}
+
+function AgentHeader({ label }: { label: string }) {
+  return (
+    <div className="flex items-center gap-2 text-xs font-medium text-violet-300">
+      <span className="flex h-5 w-5 items-center justify-center rounded-md bg-accent-soft text-[11px]">
+        ⚛
+      </span>
+      {label}
+    </div>
+  );
+}
+
+function AgentMessage({ msg }: { msg: MessageDTO }) {
+  return (
+    <div className="space-y-2">
+      <AgentHeader
+        label={
+          msg.artifactVersion ? `已完成 · 版本 v${msg.artifactVersion}` : "AtomForge"
+        }
+      />
+      <p className="text-sm leading-relaxed whitespace-pre-wrap text-neutral-300">
+        {msg.content}
+      </p>
+    </div>
+  );
+}
+
+function TabBtn({
+  active,
+  onClick,
+  children,
+}: {
+  active: boolean;
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+        active
+          ? "bg-white/10 text-white"
+          : "text-neutral-500 hover:bg-white/5 hover:text-neutral-300"
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function EmptyPreview({ streaming }: { streaming: boolean }) {
+  return (
+    <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-neutral-600">
+      <span className="text-3xl">{streaming ? "🛠️" : "🧩"}</span>
+      {streaming ? "智能体正在构建你的应用…" : "还没有生成的应用，先在左侧描述你的想法"}
+    </div>
+  );
+}

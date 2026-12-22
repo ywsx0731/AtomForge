@@ -1,0 +1,124 @@
+/**
+ * LLM 接入：直接调用 OpenAI 兼容接口（/chat/completions，SSE 流式）。
+ * 不依赖 SDK，兼容 DeepSeek / GLM / OpenRouter / OpenAI 及各类网关代理，
+ * 并正确处理推理模型（reasoning_content 与 content 分离）。
+ */
+
+export const SYSTEM_PROMPT = `你是 AtomForge 的应用构建智能体，负责根据用户需求生成可在浏览器直接运行的单文件 Web 应用。
+
+## 工作方式
+每次回复必须严格遵循以下格式：
+1. 先用 2-4 句中文简述你的实现计划（放在最前面，不要用代码块包裹）；
+2. 紧接着输出一个完整的 \`\`\`html 代码块，包含整个应用的全部代码。
+
+## 代码要求
+- 输出单个自包含的 HTML 文件：内联 <style> 与 <script>，不要引用任何本地文件或需要密钥的外部服务。
+- 如需样式库，只允许通过 CDN 引入 Tailwind（<script src="https://cdn.tailwindcss.com"></script>）；字体、图标也须走公开 CDN。
+- 应用必须真实可用：交互逻辑完整、状态管理正确，而不是静态页面。
+- 视觉要求：现代、精致、有设计感；合理使用配色、圆角、阴影、留白与过渡动画；做好响应式，在手机与桌面都可用。
+- 使用中文作为应用界面文案（除非用户另有要求）。
+- 修改类请求：基于当前应用的完整 HTML 输出完整新版本，保留已有功能，只做用户要求的改动（可顺带做明显的小优化）。
+
+## 其他
+- 如果用户的请求不明确，基于最合理的理解直接实现，并在计划里说明你的假设。
+- 不要输出多余的解释、不要输出第二个代码块。`;
+
+export type LlmMessage = {
+  role: "system" | "user" | "assistant";
+  content: string;
+};
+
+export function assertLlmConfig() {
+  const { LLM_BASE_URL, LLM_API_KEY, LLM_MODEL } = process.env;
+  if (!LLM_BASE_URL || !LLM_API_KEY || !LLM_MODEL) {
+    throw new Error(
+      "LLM 未配置：请在 .env 中设置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL（OpenAI 兼容接口）",
+    );
+  }
+  return { baseURL: LLM_BASE_URL, apiKey: LLM_API_KEY, model: LLM_MODEL };
+}
+
+export type LlmChunk =
+  | { type: "content"; text: string }
+  | { type: "reasoning"; text: string };
+
+/**
+ * 流式对话：逐段 yield 模型输出增量。
+ * - content：正文（进入计划/代码解析）
+ * - reasoning：推理模型的思考内容（用于前端展示思考进度，不参与解析）
+ */
+export async function* streamChat(
+  messages: LlmMessage[],
+  signal?: AbortSignal,
+): AsyncGenerator<LlmChunk> {
+  const { baseURL, apiKey, model } = assertLlmConfig();
+
+  // 空闲看门狗：连续 120s 无任何数据则中止，避免请求永久挂起
+  const watchdog = new AbortController();
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const resetIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => watchdog.abort(), 120_000);
+  };
+  resetIdle();
+  if (signal) {
+    if (signal.aborted) watchdog.abort();
+    else signal.addEventListener("abort", () => watchdog.abort(), { once: true });
+  }
+
+  try {
+    const res = await fetch(`${baseURL.replace(/\/$/, "")}/chat/completions`, {
+      method: "POST",
+      signal: watchdog.signal,
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ model, messages, stream: true }),
+    });
+
+    if (!res.ok || !res.body) {
+      const detail = await res.text().catch(() => "");
+      throw new Error(
+        `LLM 请求失败（${res.status}）：${detail.slice(0, 300) || res.statusText}`,
+      );
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { done, value } = await reader.read();
+      resetIdle();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        const data = trimmed.slice(5).trim();
+        if (data === "[DONE]") return;
+        try {
+          const chunk = JSON.parse(data) as {
+            choices?: Array<{
+              delta?: { content?: string | null; reasoning_content?: string | null };
+            }>;
+          };
+          const delta = chunk.choices?.[0]?.delta;
+          if (delta?.content) yield { type: "content", text: delta.content };
+          else if (delta?.reasoning_content)
+            yield { type: "reasoning", text: delta.reasoning_content };
+        } catch {
+          // 忽略无法解析的心跳/注释行
+        }
+      }
+    }
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer);
+    // 消费方提前退出（如上层思考超限中止）时主动断开连接，避免后台继续空跑
+    watchdog.abort();
+  }
+}

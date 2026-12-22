@@ -1,0 +1,188 @@
+import { asc, desc, eq } from "drizzle-orm";
+import { nanoid } from "nanoid";
+import { NextResponse } from "next/server";
+import { db } from "@/db";
+import { artifacts, messages, projects } from "@/db/schema";
+import { assertLlmConfig, streamChat, SYSTEM_PROMPT } from "@/lib/llm";
+import { parseFullResponse } from "@/lib/parse";
+
+export const maxDuration = 300;
+
+export async function POST(req: Request) {
+  const body = (await req.json()) as { projectId?: string; message?: string };
+  const projectId = body.projectId;
+  const userText = body.message?.trim();
+  if (!projectId || !userText) {
+    return NextResponse.json(
+      { error: "projectId 与 message 不能为空" },
+      { status: 400 },
+    );
+  }
+
+  const [project] = await db
+    .select()
+    .from(projects)
+    .where(eq(projects.id, projectId));
+  if (!project) {
+    return NextResponse.json({ error: "项目不存在" }, { status: 404 });
+  }
+
+  try {
+    assertLlmConfig();
+  } catch (e) {
+    return NextResponse.json(
+      { error: e instanceof Error ? e.message : "LLM 未配置" },
+      { status: 400 },
+    );
+  }
+
+  // 记录用户消息
+  await db.insert(messages).values({
+    id: nanoid(16),
+    projectId,
+    role: "user",
+    content: userText,
+    createdAt: Math.floor(Date.now() / 1000),
+  });
+
+  // 组装对话历史：历史消息 + 当前最新 HTML 上下文
+  const history = await db
+    .select()
+    .from(messages)
+    .where(eq(messages.projectId, projectId))
+    .orderBy(asc(messages.createdAt));
+
+  const [latestArtifact] = await db
+    .select()
+    .from(artifacts)
+    .where(eq(artifacts.projectId, projectId))
+    .orderBy(desc(artifacts.version))
+    .limit(1);
+
+  const llmMessages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
+    { role: "system", content: SYSTEM_PROMPT },
+  ];
+
+  if (latestArtifact) {
+    llmMessages.push({
+      role: "system",
+      content: `当前应用（版本 v${latestArtifact.version}）的完整 HTML 如下：\n\`\`\`html\n${latestArtifact.html}\n\`\`\``,
+    });
+  }
+
+  for (const m of history) {
+    if (m.role === "user") {
+      llmMessages.push({ role: "user", content: m.content });
+    } else {
+      // 助手历史只保留计划文本，避免 HTML 重复占用上下文
+      llmMessages.push({
+        role: "assistant",
+        content: m.artifactVersion
+          ? `${m.content}\n\n（已生成版本 v${m.artifactVersion}，代码见上方系统消息中的最新版本）`
+          : m.content,
+      });
+    }
+  }
+
+  // 流式转发给客户端，同时累积完整输出用于落库
+  const llmStream = streamChat(llmMessages);
+
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      let full = "";
+      let reasoningChars = 0;
+      let lastReported = 0;
+      const send = (obj: unknown) =>
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+
+      try {
+        for await (const chunk of llmStream) {
+          if (chunk.type === "content") {
+            full += chunk.text;
+            send({ type: "delta", text: chunk.text });
+          } else {
+            // 推理模型的思考内容：不参与解析，仅向前端汇报进度（每 200 字同步一次）
+            reasoningChars += chunk.text.length;
+            if (reasoningChars - lastReported >= 200) {
+              lastReported = reasoningChars;
+              send({ type: "reasoning", chars: reasoningChars });
+            }
+            if (reasoningChars > 150_000) {
+              throw new Error(
+                "模型思考时间过长，已中止。请重试，或换一个更具体的描述。",
+              );
+            }
+          }
+        }
+
+        if (!full.trim()) {
+          send({ type: "error", message: "模型未返回内容，请重试或更换模型" });
+          return;
+        }
+
+        const parsed = parseFullResponse(full);
+        let version: number | null = null;
+
+        if (parsed.html) {
+          const [maxArt] = await db
+            .select({ v: artifacts.version })
+            .from(artifacts)
+            .where(eq(artifacts.projectId, projectId))
+            .orderBy(desc(artifacts.version))
+            .limit(1);
+          version = (maxArt?.v ?? 0) + 1;
+          const now = Math.floor(Date.now() / 1000);
+
+          await db.batch([
+            db.insert(artifacts).values({
+              id: nanoid(16),
+              projectId,
+              version,
+              html: parsed.html,
+              createdAt: now,
+            }),
+            db.insert(messages).values({
+              id: nanoid(16),
+              projectId,
+              role: "assistant",
+              content: parsed.plan || "已生成应用",
+              artifactVersion: version,
+              createdAt: now,
+            }),
+            db
+              .update(projects)
+              .set({ currentVersion: version, updatedAt: now })
+              .where(eq(projects.id, projectId)),
+          ]);
+        } else {
+          // 模型未输出代码（如纯说明），仍保存助手消息
+          await db.insert(messages).values({
+            id: nanoid(16),
+            projectId,
+            role: "assistant",
+            content: parsed.plan || full,
+            createdAt: Math.floor(Date.now() / 1000),
+          });
+        }
+
+        send({ type: "done", version });
+      } catch (e) {
+        send({
+          type: "error",
+          message: e instanceof Error ? e.message : "生成失败，请重试",
+        });
+      } finally {
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+    },
+  });
+}
