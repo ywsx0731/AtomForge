@@ -49,6 +49,7 @@ export default function Workspace({ projectId }: Props) {
   const [copied, setCopied] = useState(false);
   const [hasUnsaved, setHasUnsaved] = useState(false);
   const startedRef = useRef(false);
+  const sendingRef = useRef(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   const currentVersion = project?.currentVersion ?? null;
@@ -118,7 +119,9 @@ export default function Workspace({ projectId }: Props) {
 
   async function send(text: string) {
     const content = text.trim();
-    if (!content || stream) return;
+    // stream 是异步 state，快速连点时闭包里可能还是旧值，用 ref 同步防重
+    if (!content || stream || sendingRef.current) return;
+    sendingRef.current = true;
     setInput("");
     setError(null);
     // 乐观插入用户消息
@@ -194,6 +197,7 @@ export default function Workspace({ projectId }: Props) {
       await refresh().catch(() => {});
     } finally {
       setStream(null);
+      sendingRef.current = false;
     }
   }
 
@@ -320,7 +324,7 @@ export default function Workspace({ projectId }: Props) {
                   </div>
                 </div>
               ) : (
-                <AgentMessage key={m.id} msg={m} />
+                <AgentMessage key={m.id} msg={m} artifacts={artifacts} />
               ),
             )}
 
@@ -528,14 +532,23 @@ function AgentHeader({ label }: { label: string }) {
   );
 }
 
-function AgentMessage({ msg }: { msg: MessageDTO }) {
+function AgentMessage({ msg, artifacts }: { msg: MessageDTO; artifacts: ArtifactDTO[] }) {
+  const art = artifacts.find((a) => a.version === msg.artifactVersion);
   return (
     <div className="space-y-2">
       <AgentHeader
         label={
-          msg.artifactVersion ? `已完成 · 版本 v${msg.artifactVersion}` : "AtomForge"
+          msg.artifactVersion
+            ? `已完成 · 版本 v${msg.artifactVersion} · 已处理 4 步`
+            : "AtomForge"
         }
       />
+      {msg.artifactVersion != null && (
+        <DoneStepsTimeline
+          lines={art ? art.html.split("\n").length : null}
+          version={msg.artifactVersion}
+        />
+      )}
       <p className="text-sm leading-relaxed whitespace-pre-wrap text-neutral-300">
         {msg.content}
       </p>
@@ -544,11 +557,12 @@ function AgentMessage({ msg }: { msg: MessageDTO }) {
 }
 
 type StepState = "done" | "active" | "wait";
+type StepItem = { label: string; state: StepState; note?: string };
 
-/** 生成步骤时间线：状态完全由现有 stream state 推导，不加新协议 */
+/** 生成步骤时间线（进行中）：状态完全由现有 stream state 推导，不加新协议 */
 function StepsTimeline({ stream }: { stream: StreamState }) {
   const codeStarted = stream.writingCode || stream.code.length > 0;
-  const steps: { label: string; state: StepState; note?: string }[] = [
+  const steps: StepItem[] = [
     {
       label: "理解需求",
       state: "done",
@@ -570,6 +584,31 @@ function StepsTimeline({ stream }: { stream: StreamState }) {
     },
     { label: "保存版本", state: "wait" },
   ];
+  return <StepList steps={steps} />;
+}
+
+/** 生成步骤时间线（完成后）：随消息永久保留，对应 atoms.dev 的"已处理 N 步" */
+function DoneStepsTimeline({
+  lines,
+  version,
+}: {
+  lines: number | null;
+  version: number;
+}) {
+  const steps: StepItem[] = [
+    { label: "理解需求", state: "done" },
+    { label: "制定方案", state: "done" },
+    {
+      label: "编写代码",
+      state: "done",
+      note: lines != null ? `index.html · ${lines} 行` : undefined,
+    },
+    { label: "保存版本", state: "done", note: `已保存为版本 v${version}` },
+  ];
+  return <StepList steps={steps} />;
+}
+
+function StepList({ steps }: { steps: StepItem[] }) {
   return (
     <div className="pl-1">
       {steps.map((s, i) => (

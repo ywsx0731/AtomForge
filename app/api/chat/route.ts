@@ -36,6 +36,27 @@ export async function POST(req: Request) {
     );
   }
 
+  // 防重复提交：短时间内相同内容的用户消息视为重复请求
+  // （双开标签页 / 双击发送时，前端的"最后一条是用户消息"判断存在竞态）
+  const [lastMsg] = await db
+    .select()
+    .from(messages)
+    .where(eq(messages.projectId, projectId))
+    .orderBy(desc(messages.createdAt))
+    .limit(1);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (
+    lastMsg &&
+    lastMsg.role === "user" &&
+    lastMsg.content === userText &&
+    nowSec - lastMsg.createdAt < 30
+  ) {
+    return NextResponse.json(
+      { error: "相同请求正在生成中，请稍候" },
+      { status: 429 },
+    );
+  }
+
   // 记录用户消息
   await db.insert(messages).values({
     id: nanoid(16),
