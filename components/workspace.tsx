@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import type { ArtifactDTO, MessageDTO, ProjectDTO } from "@/lib/types";
 import { StreamParser } from "@/lib/parse";
+import CodePanel from "@/components/code-panel";
 
 type Props = { projectId: string };
 
@@ -46,6 +47,7 @@ export default function Workspace({ projectId }: Props) {
   const [previewVersion, setPreviewVersion] = useState<number | null>(null);
   const [publishing, setPublishing] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [hasUnsaved, setHasUnsaved] = useState(false);
   const startedRef = useRef(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
@@ -72,6 +74,8 @@ export default function Workspace({ projectId }: Props) {
     (async () => {
       try {
         const data = await refresh();
+        // 先解除加载态再启动首条生成，否则生成期间整个页面停在"加载中…"
+        setLoading(false);
         const prompt = searchParams.get("prompt");
         if (prompt && data.messages.length === 0) {
           await send(prompt);
@@ -225,6 +229,18 @@ export default function Workspace({ projectId }: Props) {
   const shownVersion = previewVersion ?? currentVersion;
   const shownArtifact = artifacts.find((a) => a.version === shownVersion);
 
+  // 代码面板保存成功：与生成完成一致，刷新后自动切到预览
+  const handleSaved = useCallback(
+    async (v: number) => {
+      setHasUnsaved(false);
+      await refresh();
+      setPreviewVersion(v);
+      setTab("preview");
+    },
+    [refresh],
+  );
+  const handleDirtyChange = useCallback((d: boolean) => setHasUnsaved(d), []);
+
   if (loading) {
     return (
       <div className="flex h-screen items-center justify-center text-sm text-neutral-500">
@@ -310,17 +326,8 @@ export default function Workspace({ projectId }: Props) {
 
             {stream && (
               <div className="space-y-2">
-                <AgentHeader
-                  label={
-                    stream.writingCode
-                      ? "正在编写代码…"
-                      : stream.plan
-                        ? "正在规划…"
-                        : stream.reasoningChars
-                          ? `深度思考中…（已思考 ${stream.reasoningChars.toLocaleString()} 字）`
-                          : "正在思考…"
-                  }
-                />
+                <AgentHeader label="正在生成应用…" />
+                <StepsTimeline stream={stream} />
                 {!stream.writingCode && stream.plan && (
                   <p className="text-sm leading-relaxed whitespace-pre-wrap text-neutral-300">
                     {stream.plan}
@@ -447,9 +454,18 @@ export default function Workspace({ projectId }: Props) {
             </div>
           </div>
 
-          <div className="min-h-0 flex-1">
-            {tab === "preview" ? (
-              shownArtifact ? (
+          {/* 预览与代码两个页签常驻挂载：切到预览不丢失代码面板的未保存编辑 */}
+          <div
+            className={`flex min-h-0 flex-1 flex-col ${tab === "preview" ? "" : "hidden"}`}
+          >
+            {hasUnsaved && shownArtifact && !stream && (
+              <div className="border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-300">
+                代码有未保存的修改，此预览仍是 v{shownVersion} 的内容 ——
+                到「代码」页签保存后生效
+              </div>
+            )}
+            <div className="min-h-0 flex-1">
+              {shownArtifact ? (
                 <iframe
                   key={shownVersion}
                   title="应用预览"
@@ -459,13 +475,26 @@ export default function Workspace({ projectId }: Props) {
                 />
               ) : (
                 <EmptyPreview streaming={!!stream} />
-              )
-            ) : shownArtifact ? (
-              <pre className="h-full overflow-auto p-4 font-mono text-xs leading-5 text-neutral-300">
-                {shownArtifact.html}
+              )}
+            </div>
+          </div>
+          <div className={`min-h-0 flex-1 ${tab === "code" ? "" : "hidden"}`}>
+            {stream ? (
+              // 生成流式期间：实时滚动展示正在生成的代码
+              <pre className="h-full overflow-auto p-4 font-mono text-xs leading-5 break-all whitespace-pre-wrap text-neutral-300">
+                {stream.code || "等待代码输出…"}
               </pre>
+            ) : shownArtifact ? (
+              <CodePanel
+                key={shownVersion}
+                projectId={projectId}
+                html={shownArtifact.html}
+                version={shownVersion}
+                onDirtyChange={handleDirtyChange}
+                onSaved={handleSaved}
+              />
             ) : (
-              <EmptyPreview streaming={!!stream} />
+              <EmptyPreview streaming={false} />
             )}
           </div>
         </section>
@@ -511,6 +540,87 @@ function AgentMessage({ msg }: { msg: MessageDTO }) {
         {msg.content}
       </p>
     </div>
+  );
+}
+
+type StepState = "done" | "active" | "wait";
+
+/** 生成步骤时间线：状态完全由现有 stream state 推导，不加新协议 */
+function StepsTimeline({ stream }: { stream: StreamState }) {
+  const codeStarted = stream.writingCode || stream.code.length > 0;
+  const steps: { label: string; state: StepState; note?: string }[] = [
+    {
+      label: "理解需求",
+      state: "done",
+      note:
+        !stream.plan && stream.reasoningChars
+          ? `深度思考中…（已思考 ${stream.reasoningChars.toLocaleString()} 字）`
+          : undefined,
+    },
+    {
+      label: "制定方案",
+      state: codeStarted ? "done" : stream.plan ? "active" : "wait",
+    },
+    {
+      label: "编写代码",
+      state: codeStarted ? "active" : "wait",
+      note: stream.writingCode
+        ? `index.html · ${stream.code.split("\n").length} 行`
+        : undefined,
+    },
+    { label: "保存版本", state: "wait" },
+  ];
+  return (
+    <div className="pl-1">
+      {steps.map((s, i) => (
+        <div key={s.label} className="flex gap-2.5">
+          <div className="flex flex-col items-center">
+            <StepDot state={s.state} />
+            {i < steps.length - 1 && (
+              <div
+                className={`w-px flex-1 ${s.state === "done" ? "bg-emerald-500/40" : "bg-neutral-800"}`}
+              />
+            )}
+          </div>
+          <div className={`pb-2.5 ${i === steps.length - 1 ? "pb-0" : ""}`}>
+            <div
+              className={`text-xs ${
+                s.state === "done"
+                  ? "text-neutral-400"
+                  : s.state === "active"
+                    ? "font-medium text-violet-300"
+                    : "text-neutral-600"
+              }`}
+            >
+              {s.label}
+            </div>
+            {s.note && <div className="mt-0.5 text-[11px] text-neutral-500">{s.note}</div>}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function StepDot({ state }: { state: StepState }) {
+  if (state === "done") {
+    return (
+      <span className="flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500/20 text-[9px] text-emerald-400">
+        ✓
+      </span>
+    );
+  }
+  if (state === "active") {
+    return (
+      <span className="flex h-4 w-4 items-center justify-center">
+        <span className="h-2 w-2 animate-pulse rounded-full bg-violet-400" />
+      </span>
+    );
+  }
+  return (
+    <span className="flex h-4 w-4 items-center justify-center">
+      <span className="h-2 w-2 rounded-full border border-neutral-700" />
+    </span>
   );
 }
 

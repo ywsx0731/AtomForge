@@ -93,8 +93,15 @@ export async function POST(req: Request) {
       let full = "";
       let reasoningChars = 0;
       let lastReported = 0;
-      const send = (obj: unknown) =>
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+      // 客户端断开（刷新页面/关标签）后 enqueue 会抛错：
+      // 吞掉异常继续生成，保证结果照常落库，其他标签页/刷新后的页面可轮询到
+      const send = (obj: unknown) => {
+        try {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+        } catch {
+          // 客户端已断开，忽略
+        }
+      };
 
       try {
         for await (const chunk of llmStream) {
@@ -173,7 +180,11 @@ export async function POST(req: Request) {
           message: e instanceof Error ? e.message : "生成失败，请重试",
         });
       } finally {
-        controller.close();
+        try {
+          controller.close();
+        } catch {
+          // 客户端已断开时流可能已关闭
+        }
       }
     },
   });
