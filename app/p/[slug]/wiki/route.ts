@@ -1,12 +1,13 @@
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { artifacts, projects } from "@/db/schema";
+import { esc, notFoundHtml, renderMarkdown } from "@/lib/markdown";
 
 type Params = { params: Promise<{ slug: string }> };
 
 /**
  * 公开的 .wiki.md 文档页：智能体生成的应用说明，分享链接的访客可读。
- * 轻量 Markdown 渲染（标题/加粗/行内代码/代码块/列表），不引入额外依赖。
+ * Markdown 渲染复用 lib/markdown.ts（标题/加粗/行内代码/代码块/列表），无额外依赖。
  */
 export async function GET(_req: Request, { params }: Params) {
   const { slug } = await params;
@@ -65,70 +66,4 @@ ${body}
       "Cache-Control": "no-store",
     },
   });
-}
-
-function notFoundHtml() {
-  return `<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>未找到</title></head>
-<body style="font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;color:#6b7280">
-<div style="text-align:center"><p style="font-size:40px;margin:0">🔌</p><p>该链接不存在或应用已下线</p></div></body></html>`;
-}
-
-/** 极简 Markdown 渲染：已满足智能体文档用到的子集，输出前全部转义 */
-function renderMarkdown(md: string): string {
-  const lines = esc(md).split("\n");
-  const out: string[] = [];
-  let inCode = false;
-  let inList = false;
-  const closeList = () => {
-    if (inList) {
-      out.push("</ul>");
-      inList = false;
-    }
-  };
-  for (const line of lines) {
-    if (line.startsWith("```")) {
-      closeList();
-      out.push(inCode ? "</code></pre>" : "<pre><code>");
-      inCode = !inCode;
-      continue;
-    }
-    if (inCode) {
-      out.push(line);
-      continue;
-    }
-    const h = /^(#{1,3})\s+(.*)$/.exec(line);
-    if (h) {
-      closeList();
-      const level = h[1].length;
-      out.push(`<h${level}>${inline(h[2])}</h${level}>`);
-      continue;
-    }
-    if (/^[-*]\s+/.test(line)) {
-      if (!inList) {
-        out.push("<ul>");
-        inList = true;
-      }
-      out.push(`<li>${inline(line.replace(/^[-*]\s+/, ""))}</li>`);
-      continue;
-    }
-    closeList();
-    if (line.trim()) out.push(`<p>${inline(line)}</p>`);
-  }
-  closeList();
-  if (inCode) out.push("</code></pre>");
-  return out.join("\n");
-}
-
-function inline(s: string): string {
-  return s
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/`([^`]+)`/g, "<code>$1</code>");
-}
-
-function esc(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
