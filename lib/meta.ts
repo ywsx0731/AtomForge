@@ -21,8 +21,18 @@ export function buildMetaFiles(
   return [
     { path: `${META_DIR}/ATOMS.md`, content: atomsMd(project, msgs, artifacts) },
     { path: `${META_DIR}/PROGRESS.md`, content: progressMd(project, msgs, artifacts) },
-    { path: `${META_DIR}/ARCHITECTURE.md`, content: architectureMd(msgs, project.currentVersion) },
+    { path: `${META_DIR}/ARCHITECTURE.md`, content: architectureMd(msgs, artifacts, project.currentVersion) },
   ];
+}
+
+/** 版本产物描述：真实多文件优先，旧版本（files 为 null）按单文件统计 */
+function artifactShape(art: ArtifactDTO | undefined): string {
+  if (!art) return "-";
+  if (art.files?.length) {
+    const lines = art.files.reduce((n, f) => n + f.content.split("\n").length, 0);
+    return `${art.files.length} 个文件 · ${lines} 行`;
+  }
+  return `index.html · ${art.html.split("\n").length} 行`;
 }
 
 /** 按时间顺序把消息配对成「需求 → 版本产出」记录行 */
@@ -44,7 +54,7 @@ function versionRows(
       pendingReq == null ? "手动编辑" : m.artifactVersion === 1 ? "初始需求" : "迭代";
     const note = oneLine(pendingReq ?? m.content);
     const art = artifacts.find((a) => a.version === m.artifactVersion);
-    const lines = withLines && art ? `（index.html · ${art.html.split("\n").length} 行）` : "";
+    const lines = withLines ? `（${artifactShape(art)}）` : "";
     rows.push(
       `| ${fmtTime(m.createdAt)} | ${kind} | ${note}${lines} | v${m.artifactVersion} |`,
     );
@@ -72,7 +82,7 @@ updated: ${fmtTime(project.updatedAt)}
 | 项目名 | ${project.name} |
 | 当前版本 | v${project.currentVersion ?? "-"}（共 ${artifacts.length} 个版本） |
 | 发布状态 | ${project.publishedSlug ? `已发布（/p/${project.publishedSlug}）` : "未发布"} |
-| 产物形态 | 单文件自包含 HTML，浏览器直接运行 |
+| 产物形态 | ${artifactShape(artifacts.find((a) => a.version === project.currentVersion))}，浏览器直接运行 |
 
 ## 需求记录
 
@@ -102,17 +112,25 @@ ${rows.join("\n")}
 `;
 }
 
-/** 架构说明：固定技术形态 + 最新版本的实现方案（该版本助手消息的计划文本） */
-function architectureMd(msgs: MessageDTO[], version: number | null): string {
+/** 架构说明：按最新版本文件派生的技术形态 + 该版本助手消息的实现方案 */
+function architectureMd(
+  msgs: MessageDTO[],
+  artifacts: ArtifactDTO[],
+  version: number | null,
+): string {
   const plan =
     msgs.find((m) => m.role === "assistant" && m.artifactVersion === version)?.content ?? "";
+  const files = artifacts.find((a) => a.version === version)?.files ?? null;
+  const shape = files?.length
+    ? `多文件项目：入口 index.html + 相对路径引用的本地文件（${files.map((f) => f.path).join("、")}）`
+    : "单文件自包含 HTML：内联 CSS / JS，浏览器打开即用";
   return `# 架构说明
 
 ## 技术形态
 
-- 单文件自包含 HTML：内联 CSS / JS，无构建、无后端，浏览器打开即用
+- ${shape}；无构建、无后端
 - 预览运行在 sandbox iframe 中；存储访问（localStorage 等）均带沙箱兜底
-- 样式以内联 CSS 为主，允许 Tailwind CDN；多轮迭代为整文件重新生成 + 版本留存
+- 样式以本地 CSS 文件/内联 CSS 为主，允许 Tailwind CDN；多轮迭代按文件重写（未提及的文件保持不变）+ 版本留存
 
 ## 实现方案（v${version ?? "-"})
 

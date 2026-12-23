@@ -1,7 +1,8 @@
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { artifacts, projects } from "@/db/schema";
-import { splitHtml, type VirtualFile } from "@/lib/files";
+import { artifacts, messages, projects } from "@/db/schema";
+import { parseFilesJson, splitHtml, type VirtualFile } from "@/lib/files";
+import { buildMetaFiles } from "@/lib/meta";
 import { notFoundHtml, renderMarkdown } from "@/lib/markdown";
 import { viewerHtml, type ViewerVersion } from "@/lib/share";
 
@@ -31,12 +32,26 @@ export async function GET(_req: Request, { params }: Params) {
     return notFound();
   }
 
+  // .atomforge/ 元数据文件由项目数据派生（与工作区文件树一致），随代码页签只读展示
+  const msgs = await db
+    .select()
+    .from(messages)
+    .where(eq(messages.projectId, project.id))
+    .orderBy(asc(messages.createdAt));
+  const metaFiles = buildMetaFiles(
+    project,
+    msgs,
+    arts.map((a) => ({ ...a, files: parseFilesJson(a.files) })),
+  );
+
   const versions: ViewerVersion[] = arts
     .slice()
     .sort((a, b) => a.version - b.version)
     .map((a) => {
-      const files: VirtualFile[] = splitHtml(a.html);
+      // 真实多文件优先；旧版本（files 为 null）回退虚拟拆分
+      const files: VirtualFile[] = parseFilesJson(a.files) ?? splitHtml(a.html);
       if (a.wiki) files.push({ path: ".wiki.md", content: a.wiki });
+      files.push(...metaFiles);
       return {
         v: a.version,
         html: a.html,

@@ -2,6 +2,7 @@ import { and, asc, desc, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { artifacts, messages, projects } from "@/db/schema";
+import { parseFilesJson } from "@/lib/files";
 
 type Params = { params: Promise<{ id: string }> };
 
@@ -25,7 +26,11 @@ export async function GET(_req: Request, { params }: Params) {
       .orderBy(desc(artifacts.version)),
   ]);
 
-  return NextResponse.json({ project, messages: msgs, artifacts: arts });
+  return NextResponse.json({
+    project,
+    messages: msgs,
+    artifacts: arts.map((a) => ({ ...a, files: parseFilesJson(a.files) })),
+  });
 }
 
 export async function DELETE(_req: Request, { params }: Params) {

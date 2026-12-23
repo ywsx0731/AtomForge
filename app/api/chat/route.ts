@@ -11,6 +11,7 @@ import {
   PLAN_PROMPT,
   SYSTEM_PROMPT,
 } from "@/lib/llm";
+import { assemblePreview, parseFilesJson, splitHtml, INDEX_HTML } from "@/lib/files";
 import { parseFullResponse } from "@/lib/parse";
 
 export const maxDuration = 300;
@@ -24,6 +25,8 @@ export async function POST(req: Request) {
     selectedOptions?: string[];
     /** 用户批准时附加的补充要求 */
     extra?: string;
+    /** ⚡ 插队：被中止的那次生成不落库，其用户消息悬空 —— 注入忽略指令防止模型顺手实现 */
+    discardPending?: boolean;
   };
   const projectId = body.projectId;
   const userText = body.message?.trim();
@@ -80,6 +83,12 @@ export async function POST(req: Request) {
     .orderBy(desc(artifacts.version))
     .limit(1);
 
+  // 基准文件集：真实多文件优先；旧版本（files 为 null）回退虚拟拆分。
+  // 迭代合并与上下文注入共用这一份。
+  const latestFiles = latestArtifact
+    ? parseFilesJson(latestArtifact.files) ?? splitHtml(latestArtifact.html)
+    : null;
+
   // 首次生成（还没有任何版本）走两阶段：先出实现方案，用户批准后再写代码
   const planPhase = !latestArtifact && !body.approvePlan;
   const buildPhase = !latestArtifact && !!body.approvePlan;
@@ -131,10 +140,12 @@ export async function POST(req: Request) {
       : { role: "system", content: SYSTEM_PROMPT },
   ];
 
-  if (latestArtifact) {
+  if (latestArtifact && latestFiles) {
     llmMessages.push({
       role: "system",
-      content: `当前应用（版本 v${latestArtifact.version}）的完整 HTML 如下：\n\`\`\`html\n${latestArtifact.html}\n\`\`\`${
+      content: `当前应用（版本 v${latestArtifact.version}）由以下文件组成：\n${latestFiles
+        .map((f) => `\`\`\`file ${f.path}\n${f.content}\n\`\`\``)
+        .join("\n")}${
         latestArtifact.wiki
           ? `\n\n当前的项目文档（.wiki.md，请在本次回复中同步更新它）：\n\`\`\`wiki\n${latestArtifact.wiki}\n\`\`\``
           : ""
@@ -164,13 +175,44 @@ export async function POST(req: Request) {
     llmMessages.push({
       role: "system",
       content: chosen.length
-        ? `上面的实现方案已经用户确认。用户从方案中选定了以下条目：\n${chosen.map((s) => `- ${s}`).join("\n")}\n请严格按照选定的条目直接开始输出：先输出完整的 \`\`\`html 代码块，再输出 \`\`\`wiki 文档代码块。不要实现未选定的条目，不要再重复或修改实现方案，也不要输出任何计划文字。`
+        ? `上面的实现方案已经用户确认。用户从方案中选定了以下条目：\n${chosen.map((s) => `- ${s}`).join("\n")}\n请严格按照选定的条目直接开始输出：逐个输出实现方案所需的 \`\`\`file <路径> 代码块，再输出 \`\`\`wiki 文档代码块。不要实现未选定的条目，不要再重复或修改实现方案，也不要输出任何计划文字。`
         : APPROVED_PLAN_INSTRUCTION,
+    });
+  }
+
+  // ⚡ 插队丢弃：被中止的那次生成不落库，它的用户消息悬空在历史末尾
+  //（此时最后两条都是 user）。不明确忽略的话，模型会把这条悬空请求当作待办，
+  // 在本次回复里顺手实现（线上实测：插队消息的回复里把被丢弃的需求也做了）
+  const prev = history[history.length - 2];
+  if (
+    body.discardPending &&
+    history.length >= 2 &&
+    prev?.role === "user" &&
+    history[history.length - 1]?.role === "user"
+  ) {
+    llmMessages.push({
+      role: "system",
+      content: `重要：历史末尾第二条用户消息「${prev.content.slice(0, 200)}」的生成已被用户取消（用户改为先执行最新请求）。请完全忽略那条消息的需求：不要实现、不要回答、不要提及它，只响应最后一条用户消息。`,
     });
   }
 
   // 流式转发给客户端，同时累积完整输出用于落库
   const llmStream = streamChat(llmMessages);
+
+  // 本次生成的起始时间：cancel_at 只对「标记晚于本次开始」的停止请求生效。
+  // 不在开始时清标记 —— ⚡ 插队场景下旧实例可能还没轮询到标记，新请求若清掉
+  // 它，旧生成会漏停（改为按时间戳判定，旧标记对新生成天然失效）
+  const startedAt = Math.floor(Date.now() / 1000);
+
+  // 残留标记清理：只清久远到不可能仍有生成在读取的标记（生成最长 300s + 余量）。
+  // 新近的旧标记保留 —— 它可能正被被插队中止的旧实例等待轮询
+  const [residualFlag] = await db
+    .select({ c: projects.cancelAt })
+    .from(projects)
+    .where(eq(projects.id, projectId));
+  if (residualFlag?.c && startedAt - residualFlag.c > 420) {
+    await db.update(projects).set({ cancelAt: null }).where(eq(projects.id, projectId));
+  }
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
@@ -189,7 +231,26 @@ export async function POST(req: Request) {
       };
 
       try {
+        // 停止检测：每 2s 查一次 cancel_at 标记（DB 是跨 serverless 实例的共享存储）
+        let lastFlagCheck = Date.now();
         for await (const chunk of llmStream) {
+          const nowMs = Date.now();
+          if (nowMs - lastFlagCheck > 2000) {
+            lastFlagCheck = nowMs;
+            const [flag] = await db
+              .select({ c: projects.cancelAt })
+              .from(projects)
+              .where(eq(projects.id, projectId));
+            if (flag?.c && flag.c >= startedAt) {
+              // 用户请求停止（标记晚于本次开始）：不落库本次结果，清掉标记后通知前端
+              await db
+                .update(projects)
+                .set({ cancelAt: null })
+                .where(eq(projects.id, projectId));
+              send({ type: "stopped" });
+              return;
+            }
+          }
           if (chunk.type === "content") {
             full += chunk.text;
             send({ type: "delta", text: chunk.text });
@@ -237,7 +298,12 @@ export async function POST(req: Request) {
 
         let version: number | null = null;
 
-        if (parsed.html) {
+        // 本次输出的文件：```file 块优先；裸 ```html 兜底为 index.html 单文件
+        const incoming =
+          parsed.files ??
+          (parsed.html ? [{ path: INDEX_HTML, content: parsed.html }] : null);
+
+        if (incoming) {
           const [maxArt] = await db
             .select({ v: artifacts.version })
             .from(artifacts)
@@ -247,12 +313,20 @@ export async function POST(req: Request) {
           version = (maxArt?.v ?? 0) + 1;
           const now = Math.floor(Date.now() / 1000);
 
+          // 按路径覆盖合并到基准文件集：迭代只重写有变化的文件，其余原样保留
+          const merged = new Map<string, string>();
+          for (const f of latestFiles ?? []) merged.set(f.path, f.content);
+          for (const f of incoming) merged.set(f.path, f.content);
+          const files = [...merged].map(([path, content]) => ({ path, content }));
+          const html = assemblePreview(files);
+
           await db.batch([
             db.insert(artifacts).values({
               id: nanoid(16),
               projectId,
               version,
-              html: parsed.html,
+              html,
+              files: JSON.stringify(files),
               wiki: parsed.wiki,
               createdAt: now,
             }),

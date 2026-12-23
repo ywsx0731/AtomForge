@@ -1,6 +1,9 @@
 /**
- * 虚拟文件树：把智能体生成的单文件 HTML 拆分为 index.html / css / js 展示与编辑，
- * 保存或预览时重组回完整 HTML。约束：split → assemble（无编辑）必须逐字节还原原文。
+ * 文件工具：
+ * - 真实多文件项目（新版）：assemblePreview 组装为可预览单文档，buildTree 递归建树。
+ * - 旧版单文件项目的虚拟拆分兼容：splitHtml 把内联 style/script 拆为 index.html /
+ *   css / js 展示，assembleFiles 重组回完整 HTML。约束：split → assemble（无编辑）
+ *   必须逐字节还原原文。
  *
  * 拆分方式：index.html 中每个被拆出的位置替换为真实的引用标签（与常规多文件项目
  * 一致，代码查看时三个文件各自完整可读）：
@@ -84,37 +87,99 @@ export function assembleFiles(files: VirtualFile[]): string {
   return html;
 }
 
-/** 文件树节点（目录一层嵌套，子节点必为文件） */
+/**
+ * 文件列表 → 可预览单文档：以 index.html 为底，把引用到的本地 css/js
+ * 内联回去（按 href/src 值定位，标签属性保留；未被引用的文件不内联）。
+ * 预览 iframe srcDoc、发布 raw、fork 都消费这个组装结果。
+ */
+export function assemblePreview(files: VirtualFile[]): string {
+  const index = files.find((f) => f.path === INDEX_HTML);
+  if (!index) return files.map((f) => f.content).join("\n");
+
+  let html = index.content;
+  for (const f of files) {
+    if (f.path === INDEX_HTML) continue;
+    const escPath = f.path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (/\.css$/i.test(f.path)) {
+      const re = new RegExp(`<link\\b([^>]*?)\\shref=["']${escPath}["']([^>]*)>`, "gi");
+      // 虚拟拆分产生的 <link attrs rel="stylesheet" href> 还原时去掉 rel，避免泄漏进 <style>
+      html = html.replace(re, (_m, pre: string, post: string) => {
+        const attrs = `${pre}${post}`.replace(/\srel="stylesheet"/gi, "");
+        return `<style${attrs}>${f.content}</style>`;
+      });
+    } else if (/\.(js|mjs)$/i.test(f.path)) {
+      const re = new RegExp(`<script\\b([^>]*?)\\ssrc=["']${escPath}["']([^>]*)>\\s*</script>`, "gi");
+      html = html.replace(re, (_m, pre: string, post: string) => `<script${pre}${post}>${f.content}</script>`);
+    }
+  }
+  return html;
+}
+
+/**
+ * 项目文件路径校验：相对路径、无目录穿越、必须带扩展名。
+ * 允许字母数字下划线、.、- 与 / 分隔（如 index.html、css/style.css、data/cards.json）。
+ */
+export function isValidProjectPath(path: string): boolean {
+  return (
+    path.length > 0 &&
+    path.length <= 120 &&
+    !path.includes("..") &&
+    !path.includes("\\") &&
+    !path.startsWith("/") &&
+    /^[\w][\w.-]*(\/[\w.-]+)*\.[A-Za-z0-9]{1,8}$/.test(path)
+  );
+}
+
+/** 从 artifacts.files JSON 列解析文件列表；空/损坏数据返回 null（回退虚拟拆分） */
+export function parseFilesJson(json: string | null | undefined): VirtualFile[] | null {
+  if (!json) return null;
+  try {
+    const arr = JSON.parse(json) as unknown;
+    if (!Array.isArray(arr)) return null;
+    const files: VirtualFile[] = [];
+    for (const item of arr) {
+      const f = item as Partial<VirtualFile>;
+      if (typeof f?.path !== "string" || typeof f?.content !== "string") return null;
+      files.push({ path: f.path, content: f.content });
+    }
+    return files;
+  } catch {
+    return null;
+  }
+}
+
+/** 文件树节点：目录可任意深度嵌套（dir.path 为根起算的完整路径，用于折叠/渲染 key） */
 export type FileTreeNode =
-  | { type: "dir"; name: string; children: FileTreeFile[] }
+  | { type: "dir"; name: string; path: string; children: FileTreeNode[] }
   | { type: "file"; name: string; path: string; lines: number };
 
-export type FileTreeFile = { type: "file"; name: string; path: string; lines: number };
-
-/** 把扁平路径列表构建为目录树（css/ js/ 等一级目录） */
-export function buildTree(files: VirtualFile[]): FileTreeNode[] {
+/** 把扁平路径列表构建为目录树（css/、js/、data/pages/ 等任意层级） */
+export function buildTree(files: VirtualFile[], prefix = ""): FileTreeNode[] {
   const dirs = new Map<string, VirtualFile[]>();
   const roots: VirtualFile[] = [];
   for (const f of files) {
-    const slash = f.path.indexOf("/");
+    // 相对当前层级的路径仅用于判定下一层目录名；节点始终保留完整 path（选中/保存按它定位）
+    const rel = prefix && f.path.startsWith(`${prefix}/`) ? f.path.slice(prefix.length + 1) : f.path;
+    const slash = rel.indexOf("/");
     if (slash === -1) roots.push(f);
     else {
-      const dir = f.path.slice(0, slash);
+      const dir = rel.slice(0, slash);
       if (!dirs.has(dir)) dirs.set(dir, []);
       dirs.get(dir)!.push(f);
     }
   }
   const nodes: FileTreeNode[] = [...roots.map(toNode)];
   for (const [dir, children] of [...dirs.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    nodes.push({ type: "dir", name: dir, children: children.map(toNode) });
+    const full = prefix ? `${prefix}/${dir}` : dir;
+    nodes.push({ type: "dir", name: dir, path: full, children: buildTree(children, full) });
   }
   return nodes;
 }
 
-function toNode(f: VirtualFile): FileTreeFile {
+function toNode(f: VirtualFile): FileTreeNode {
   return {
     type: "file",
-    name: f.path.includes("/") ? f.path.slice(f.path.indexOf("/") + 1) : f.path,
+    name: f.path.includes("/") ? f.path.slice(f.path.lastIndexOf("/") + 1) : f.path,
     path: f.path,
     lines: f.content ? f.content.split("\n").length : 0,
   };

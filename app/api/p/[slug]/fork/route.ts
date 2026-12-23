@@ -42,6 +42,7 @@ export async function POST(_req: Request, { params }: Params) {
         projectId: id,
         version: a.version,
         html: a.html,
+        files: a.files,
         wiki: a.wiki,
         createdAt: a.createdAt,
       }),

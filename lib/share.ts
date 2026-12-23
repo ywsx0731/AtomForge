@@ -1,7 +1,7 @@
 /**
  * 公开分享页查看器（对标 atoms.dev 的 share page）：
  * 顶栏（项目名 / 版本切换 / 页签 / 全屏运行 / 创作同款）+ 沙箱 iframe 预览
- * + 只读代码树（splitHtml 虚拟文件 + .wiki.md）+ 渲染好的应用文档。
+ * + 只读代码树（真实多文件，旧版本回退虚拟拆分 + .wiki.md）+ 渲染好的应用文档。
  * 输出自包含 HTML，全部数据以 JSON 注入，版本切换纯前端完成。
  */
 
@@ -11,7 +11,7 @@ export type ViewerVersion = {
   v: number;
   /** 完整应用 HTML（iframe srcdoc） */
   html: string;
-  /** 服务端预拆的虚拟文件（含 .wiki.md，若有） */
+  /** 服务端准备好的文件列表（含 .wiki.md，若有） */
   files: VirtualFile[];
   /** 服务端预渲染的 wiki HTML（无文档时为空串） */
   wikiHtml: string;
@@ -162,41 +162,56 @@ function render() {
   docEl.innerHTML = cur().wikiHtml || '<p class="muted">该版本没有附带项目文档。</p>';
 }
 
-/* 一级目录的虚拟文件树（根文件在前，目录展开） */
+/* 文件树（目录可嵌套：根文件在前，目录按名排序、默认展开） */
 function buildTreeEl() {
   tree.innerHTML = "";
-  var dirs = {};
-  var order = [];
-  var roots = [];
-  cur().files.forEach(function (f) {
-    var i = f.path.indexOf("/");
-    if (i === -1) { roots.push(f); return; }
-    var d = f.path.slice(0, i);
-    if (!dirs[d]) { dirs[d] = []; order.push(d); }
-    dirs[d].push(f);
-  });
-  roots.forEach(function (f) { tree.appendChild(row(f, false)); });
-  order.sort().forEach(function (d) {
-    var head = document.createElement("div");
-    head.className = "trow tdir";
-    head.textContent = "▼ " + d + "/";
-    tree.appendChild(head);
-    dirs[d].forEach(function (f) { tree.appendChild(row(f, true)); });
-  });
+  appendNodes(tree, makeTree(cur().files), 0);
 }
 
-function row(f, indent) {
-  var el = document.createElement("div");
-  el.className = "trow" + (f.path === activePath ? " on" : "");
-  if (indent) el.style.paddingLeft = "24px";
-  var n = document.createElement("span");
-  n.textContent = f.path.slice(f.path.indexOf("/") + 1);
-  var l = document.createElement("span");
-  l.className = "lines";
-  l.textContent = f.content.split("\\n").length + " 行";
-  el.appendChild(n); el.appendChild(l);
-  el.onclick = function () { activePath = f.path; buildTreeEl(); showFile(); };
-  return el;
+function makeTree(files) {
+  return makeTreeRel(files.map(function (f) { return { path: f.path, rel: f.path, content: f.content }; }));
+}
+/* rel 只用于逐层分组；节点始终携带完整 path（showFile 按它定位文件） */
+function makeTreeRel(items) {
+  var nodes = [];
+  var dirs = {};
+  var order = [];
+  items.forEach(function (f) {
+    var i = f.rel.indexOf("/");
+    if (i === -1) { nodes.push({ type: "file", name: f.rel, path: f.path, content: f.content }); return; }
+    var d = f.rel.slice(0, i);
+    if (!dirs[d]) { dirs[d] = []; order.push(d); }
+    dirs[d].push({ path: f.path, rel: f.rel.slice(i + 1), content: f.content });
+  });
+  order.sort().forEach(function (d) {
+    nodes.push({ type: "dir", name: d, path: d, children: makeTreeRel(dirs[d]) });
+  });
+  return nodes;
+}
+
+function appendNodes(container, nodes, depth) {
+  nodes.forEach(function (n) {
+    if (n.type === "dir") {
+      var head = document.createElement("div");
+      head.className = "trow tdir";
+      if (depth) head.style.paddingLeft = (8 + depth * 14) + "px";
+      head.textContent = "▼ " + n.name + "/";
+      container.appendChild(head);
+      appendNodes(container, n.children, depth + 1);
+      return;
+    }
+    var el = document.createElement("div");
+    el.className = "trow" + (n.path === activePath ? " on" : "");
+    if (depth) el.style.paddingLeft = (8 + depth * 14) + "px";
+    var nm = document.createElement("span");
+    nm.textContent = n.name;
+    var l = document.createElement("span");
+    l.className = "lines";
+    l.textContent = n.content.split("\\n").length + " 行";
+    el.appendChild(nm); el.appendChild(l);
+    el.onclick = function () { activePath = n.path; buildTreeEl(); showFile(); };
+    container.appendChild(el);
+  });
 }
 
 function showFile() {
@@ -208,7 +223,9 @@ function showFile() {
   codeEl.textContent = f.content;
   hint.textContent = f.path === ".wiki.md"
     ? "智能体生成的项目文档（只读）"
-    : "智能体生成的应用代码（只读）";
+    : f.path.indexOf(".atomforge/") === 0
+      ? "项目元数据（只读，随对话与版本自动更新）"
+      : "智能体生成的应用代码（只读）";
 }
 
 render();

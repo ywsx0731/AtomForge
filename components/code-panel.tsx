@@ -5,7 +5,6 @@ import {
   INDEX_HTML,
   buildTree,
   splitHtml,
-  type FileTreeFile,
   type FileTreeNode,
   type VirtualFile,
 } from "@/lib/files";
@@ -14,6 +13,8 @@ type Props = {
   projectId: string;
   html: string;
   version: number | null;
+  /** 真实多文件列表（新版 artifact）；旧版本为 null，回退虚拟拆分 html */
+  files?: VirtualFile[] | null;
   /** 智能体生成的应用文档（.wiki.md），展示为只读文件 */
   wiki?: string | null;
   /** .atomforge/ 项目元数据（服务端从对话/版本派生），只读展示 */
@@ -28,20 +29,21 @@ const WIKI_PATH = ".wiki.md";
 const META_DIR = ".atomforge";
 
 /**
- * 代码面板：左侧虚拟文件树 + 右侧轻量编辑器。
- * 编辑只改本地 state，保存时把文件列表交给服务端重组为新版本。
+ * 代码面板：左侧文件树 + 右侧轻量编辑器。
+ * 编辑只改本地 state，保存时把文件列表交给服务端存为新版本。
  * .wiki.md 与 .atomforge/ 是智能体产出/维护的文档，只读展示、不参与保存。
  */
 export default function CodePanel({
   projectId,
   html,
   version,
+  files: artifactFiles,
   wiki,
   metaFiles = [],
   onDirtyChange,
   onSaved,
 }: Props) {
-  const original = useMemo(() => splitHtml(html), [html]);
+  const original = useMemo(() => artifactFiles ?? splitHtml(html), [artifactFiles, html]);
   const [files, setFiles] = useState<VirtualFile[]>(original);
   const [activePath, setActivePath] = useState(INDEX_HTML);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -211,39 +213,42 @@ function Tree({
   collapsed,
   onToggleDir,
   onSelect,
+  depth = 0,
 }: {
   nodes: FileTreeNode[];
   dirty: Set<string>;
   activePath: string;
   collapsed: Set<string>;
-  onToggleDir: (name: string) => void;
+  onToggleDir: (path: string) => void;
   onSelect: (path: string) => void;
+  depth?: number;
 }) {
   return (
     <div className="space-y-px px-1.5 text-xs">
       {nodes.map((n) =>
         n.type === "dir" ? (
-          <div key={n.name}>
+          <div key={n.path}>
             <button
-              onClick={() => onToggleDir(n.name)}
-              className="flex w-full items-center gap-1 rounded px-1.5 py-1 text-left text-neutral-400 hover:bg-white/5"
+              onClick={() => onToggleDir(n.path)}
+              style={{ paddingLeft: 6 + depth * 12 }}
+              className="flex w-full items-center gap-1 rounded py-1 pr-1.5 text-left text-neutral-400 hover:bg-white/5"
             >
               <span className="w-3 text-[9px] text-neutral-600">
-                {collapsed.has(n.name) ? "▶" : "▼"}
+                {collapsed.has(n.path) ? "▶" : "▼"}
               </span>
               <span>{n.name}</span>
             </button>
-            {!collapsed.has(n.name) &&
-              n.children.map((c) => (
-                <FileRow
-                  key={c.path}
-                  node={c}
-                  dirty={dirty.has(c.path)}
-                  active={c.path === activePath}
-                  indent
-                  onSelect={onSelect}
-                />
-              ))}
+            {!collapsed.has(n.path) && (
+              <Tree
+                nodes={n.children}
+                dirty={dirty}
+                activePath={activePath}
+                collapsed={collapsed}
+                onToggleDir={onToggleDir}
+                onSelect={onSelect}
+                depth={depth + 1}
+              />
+            )}
           </div>
         ) : (
           <FileRow
@@ -251,6 +256,7 @@ function Tree({
             node={n}
             dirty={dirty.has(n.path)}
             active={n.path === activePath}
+            indent={depth}
             onSelect={onSelect}
           />
         ),
@@ -263,21 +269,22 @@ function FileRow({
   node,
   dirty,
   active,
-  indent,
+  indent = 0,
   onSelect,
 }: {
-  node: FileTreeFile;
+  node: Extract<FileTreeNode, { type: "file" }>;
   dirty: boolean;
   active: boolean;
-  indent?: boolean;
+  indent?: number;
   onSelect: (path: string) => void;
 }) {
   return (
     <button
       onClick={() => onSelect(node.path)}
-      className={`flex w-full items-center gap-1.5 rounded px-1.5 py-1 text-left transition ${
+      style={{ paddingLeft: 6 + (indent + 1) * 12 }}
+      className={`flex w-full items-center gap-1.5 rounded py-1 pr-1.5 text-left transition ${
         active ? "bg-accent-soft text-violet-200" : "text-neutral-400 hover:bg-white/5"
-      } ${indent ? "pl-6" : ""}`}
+      }`}
     >
       <span className="truncate">{node.name}</span>
       {dirty && <span className="text-[9px] text-amber-400">●</span>}

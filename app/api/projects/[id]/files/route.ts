@@ -3,14 +3,15 @@ import { nanoid } from "nanoid";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { artifacts, messages, projects } from "@/db/schema";
-import { assembleFiles, INDEX_HTML, type VirtualFile } from "@/lib/files";
+import { assemblePreview, INDEX_HTML, isValidProjectPath, type VirtualFile } from "@/lib/files";
 
 type Params = { params: Promise<{ id: string }> };
 
-/** 校验前端提交的文件列表：路径合法、index.html 必须存在 */
+/** 校验前端提交的文件列表：路径合法（相对路径、无穿越）、无重复、index.html 必须存在 */
 function parseFiles(input: unknown): VirtualFile[] | null {
   if (!Array.isArray(input)) return null;
   const files: VirtualFile[] = [];
+  const seen = new Set<string>();
   for (const item of input) {
     if (
       !item ||
@@ -21,14 +22,14 @@ function parseFiles(input: unknown): VirtualFile[] | null {
       return null;
     }
     const path = (item as VirtualFile).path;
-    // 只允许拆分器产出的路径形态，防止路径穿越或写入任意文件
-    if (!/^(index\.html|css\/[\w-]+\.css|js\/[\w-]+\.js)$/.test(path)) return null;
+    if (!isValidProjectPath(path) || seen.has(path)) return null;
+    seen.add(path);
     files.push({ path, content: (item as VirtualFile).content });
   }
   return files.some((f) => f.path === INDEX_HTML) ? files : null;
 }
 
-/** 保存手动编辑：把虚拟文件列表重组为完整 HTML，存为新版本 */
+/** 保存手动编辑：文件列表存为真实多文件版本，并组装出可预览的单文档 html */
 export async function POST(req: Request, { params }: Params) {
   const { id } = await params;
   const body = (await req.json()) as { files?: unknown; baseVersion?: number };
@@ -42,7 +43,7 @@ export async function POST(req: Request, { params }: Params) {
     return NextResponse.json({ error: "项目不存在" }, { status: 404 });
   }
 
-  const html = assembleFiles(files);
+  const html = assemblePreview(files);
   if (!html.trim()) {
     return NextResponse.json({ error: "index.html 内容为空" }, { status: 400 });
   }
@@ -67,7 +68,7 @@ export async function POST(req: Request, { params }: Params) {
   const baseNote = body.baseVersion ? `基于 v${body.baseVersion}` : "基于最新版本";
 
   await db.batch([
-    db.insert(artifacts).values({ id: nanoid(16), projectId: id, version, html, wiki: base?.wiki ?? null, createdAt: now }),
+    db.insert(artifacts).values({ id: nanoid(16), projectId: id, version, html, files: JSON.stringify(files), wiki: base?.wiki ?? null, createdAt: now }),
     db.insert(messages).values({
       id: nanoid(16),
       projectId: id,

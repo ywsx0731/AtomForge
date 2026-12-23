@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import type { ArtifactDTO, MessageDTO, ProjectDTO } from "@/lib/types";
-import { StreamParser } from "@/lib/parse";
+import { StreamParser, type StreamFile } from "@/lib/parse";
 import { APPROVAL_MARKER } from "@/lib/llm";
 import { buildMetaFiles } from "@/lib/meta";
 import CodePanel from "@/components/code-panel";
@@ -13,7 +13,8 @@ type Props = { projectId: string };
 
 type StreamState = {
   plan: string;
-  code: string;
+  /** 流式解析出的文件列表（含正在写入的未闭合块） */
+  files: StreamFile[];
   writingCode: boolean;
   /** 构建阶段（方案已批准）为 true：「制定方案」步骤直接显示完成 */
   planApproved?: boolean;
@@ -84,6 +85,45 @@ export default function Workspace({ projectId }: Props) {
   const startedRef = useRef(false);
   const sendingRef = useRef(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
+  // 消息队列：生成进行中发送的消息先入队，当前生成结束后自动依次发送
+  const [queue, setQueue] = useState<string[]>([]);
+  const queueRef = useRef<string[]>([]);
+  const [queuePaused, setQueuePaused] = useState(false);
+  const queuePausedRef = useRef(false);
+  const [queueOpen, setQueueOpen] = useState(true);
+  /** 正在按队列处理的消息（出队后、生成结束前）：显示为「处理中」行，恢复队列后面板不会瞬间消失 */
+  const [queueCurrent, setQueueCurrent] = useState<string | null>(null);
+  // 处理中行的归属令牌：立即发送插队会换掉处理中消息，旧一次生成的收尾
+  // 不得把自己之后设置的新「处理中」行清掉（只有持有最新令牌的收尾才能清）
+  const queueCurrentTokenRef = useRef(0);
+  // 生成结束后的「下一步建议」（label 短语，prompt 点击后填充到输入框）
+  const [suggestions, setSuggestions] = useState<
+    { label: string; prompt: string }[]
+  >([]);
+  const abortRef = useRef<AbortController | null>(null);
+  // 用户主动停止标记：让被中止的 runChat 静默收场，不当作错误
+  const stoppedRef = useRef(false);
+  // 静默停止标记：立即发送插队时中止当前生成，不显示「未完成」横幅
+  const stopSilentRef = useRef(false);
+  // 队列消息就地编辑：正在编辑的行下标与草稿
+  const [editingIdx, setEditingIdx] = useState<number | null>(null);
+  const [editText, setEditText] = useState("");
+  // 用户消息操作：复制成功反馈 + 就地编辑后重新发送
+  const [copyOkId, setCopyOkId] = useState<string | null>(null);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [msgEditText, setMsgEditText] = useState("");
+  // 停止确认对话框：点 ⏹ 后先确认再中止（误触防护）
+  const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
+
+  function setQueueBoth(list: string[]) {
+    queueRef.current = list;
+    setQueue(list);
+  }
+
+  function setQueuePausedBoth(v: boolean) {
+    queuePausedRef.current = v;
+    setQueuePaused(v);
+  }
 
   const currentVersion = project?.currentVersion ?? null;
 
@@ -125,7 +165,7 @@ export default function Workspace({ projectId }: Props) {
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [msgs.length, stream?.plan, stream?.code]);
+  }, [msgs.length, stream?.plan, stream?.files]);
 
   // 生成进行中检测：最后一条是用户消息且本地没有活跃流，
   // 说明生成由刷新前的页面或其他标签页发起 —— 轮询等待结果，完成后自动展示。
@@ -182,20 +222,27 @@ export default function Workspace({ projectId }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingApproval, lastMsg?.id]);
 
-  // 勾选状态与补充要求：新方案出来时重置（默认全选）
+  // 勾选状态与补充要求：新方案出来时重置（默认全选），并重启倒计时
   const [planSelections, setPlanSelections] = useState<boolean[]>([]);
   const [planExtra, setPlanExtra] = useState("");
+  // 补充要求开关：默认不勾选，勾选后输入的补充内容才会随批准带上
+  const [planExtraOn, setPlanExtraOn] = useState(false);
+  // 用户勾选条目或输入补充后取消自动批准倒计时，改为手动批准
+  const [planTimerStopped, setPlanTimerStopped] = useState(false);
   useEffect(() => {
     if (planOptions) {
       setPlanSelections(planOptions.options.map(() => true));
       setPlanExtra("");
+      setPlanExtraOn(false);
+      setPlanTimerStopped(false);
     }
   }, [planOptions]);
 
-  // 批准倒计时：卡片出现后 60s 归零，自动按当前勾选与补充内容批准
+  // 批准倒计时：卡片出现后 60s 归零，自动按当前勾选与补充内容批准；
+  // 用户勾选任一条目或输入文字后取消
   const [approvalLeft, setApprovalLeft] = useState<number | null>(null);
   useEffect(() => {
-    if (!pendingApproval) {
+    if (!pendingApproval || planTimerStopped) {
       setApprovalLeft(null);
       return;
     }
@@ -205,18 +252,18 @@ export default function Workspace({ projectId }: Props) {
       1000,
     );
     return () => clearInterval(timer);
-  }, [pendingApproval, lastMsg?.id]);
+  }, [pendingApproval, planTimerStopped, lastMsg?.id]);
 
   /**
    * 与 /api/chat 的流式交互（发送需求与批准方案共用）：
    * 处理 SSE 事件，成功后刷新数据；普通生成完成会切到预览。
-   * 返回 "plan"（方案已就绪待批准）或 "done"（版本已生成）。
+   * 返回 "plan"（方案已就绪待批准）、"done"（版本已生成）或 "stopped"（被用户停止）。
    */
   async function runChat(
     body: Record<string, unknown>,
     optimisticUserMsg: string,
     planApproved = false,
-  ): Promise<"plan" | "done"> {
+  ): Promise<"plan" | "done" | "stopped"> {
     // stream 是异步 state，快速连点时闭包里可能还是旧值，用 ref 同步防重
     if (sendingRef.current) return "done";
     sendingRef.current = true;
@@ -233,15 +280,18 @@ export default function Workspace({ projectId }: Props) {
         createdAt: Math.floor(Date.now() / 1000),
       },
     ]);
-    setStream({ plan: "", code: "", writingCode: false, planApproved });
+    setStream({ plan: "", files: [], writingCode: false, planApproved });
     setStaleGeneration(false);
 
     const parser = new StreamParser();
+    const ac = new AbortController();
+    abortRef.current = ac;
     try {
       const res = await fetch(`/api/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
+        signal: ac.signal,
       });
       if (!res.ok || !res.body) {
         const data = (await res.json().catch(() => null)) as
@@ -256,6 +306,7 @@ export default function Workspace({ projectId }: Props) {
       let failed: string | null = null;
       let gotDone = false;
       let gotPlanReady = false;
+      let gotStopped = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -266,7 +317,13 @@ export default function Workspace({ projectId }: Props) {
         for (const evt of events) {
           if (!evt.startsWith("data: ")) continue;
           const payload = JSON.parse(evt.slice(6)) as {
-            type: "delta" | "reasoning" | "done" | "error" | "plan_ready";
+            type:
+              | "delta"
+              | "reasoning"
+              | "done"
+              | "error"
+              | "plan_ready"
+              | "stopped";
             text?: string;
             chars?: number;
             version?: number;
@@ -286,8 +343,18 @@ export default function Workspace({ projectId }: Props) {
             gotDone = true;
           } else if (payload.type === "plan_ready") {
             gotPlanReady = true;
+          } else if (payload.type === "stopped") {
+            gotStopped = true;
           }
         }
+      }
+      // 用户停止：服务端已中止且未落库，静默收场并提示可重发
+      if (gotStopped || stoppedRef.current) {
+        stoppedRef.current = false;
+        if (stopSilentRef.current) stopSilentRef.current = false;
+        else setStaleGeneration(true);
+        await refresh().catch(() => {});
+        return "stopped";
       }
       if (failed) throw new Error(failed);
       // 流结束但没收到 done/plan_ready：服务端被中断（超时/重启），结果不会落库
@@ -302,10 +369,20 @@ export default function Workspace({ projectId }: Props) {
       setTab("preview");
       return "done";
     } catch (e) {
+      // 本地主动停止（fetch 被 abort）同样静默收场
+      if (stoppedRef.current) {
+        stoppedRef.current = false;
+        setError(null);
+        if (stopSilentRef.current) stopSilentRef.current = false;
+        else setStaleGeneration(true);
+        await refresh().catch(() => {});
+        return "stopped";
+      }
       setError(e instanceof Error ? e.message : "生成失败，请重试");
       await refresh().catch(() => {});
       throw e instanceof Error ? e : new Error("生成失败");
     } finally {
+      if (abortRef.current === ac) abortRef.current = null;
       setStream(null);
       sendingRef.current = false;
     }
@@ -313,9 +390,206 @@ export default function Workspace({ projectId }: Props) {
 
   async function send(text: string) {
     const content = text.trim();
-    if (!content || stream || sendingRef.current) return;
+    if (!content) return;
+    // 生成进行中不直接发送：加入队列，当前任务结束后自动依次处理
+    if (stream || sendingRef.current) {
+      setQueueBoth([...queueRef.current, content]);
+      setQueueOpen(true);
+      setInput("");
+      return;
+    }
     setInput("");
-    await runChat({ projectId, message: content }, content);
+    setSuggestions([]);
+    let result: "plan" | "done" | "stopped";
+    try {
+      result = await runChat({ projectId, message: content }, content);
+    } catch {
+      return; // 失败已展示错误，不打断队列剩余内容
+    }
+    if (result === "done") {
+      void afterDone();
+      void continueQueue();
+    }
+    // "plan"（等待方案批准）与 "stopped" 时暂停自动处理，队列保留
+  }
+
+  /** 队列处理：取出队首消息发送，成功完成后继续下一条；失败/暂停/等待批准时停止 */
+  async function continueQueue() {
+    if (queuePausedRef.current) return;
+    // 已有生成在跑（如暂停后立刻恢复）：不动队列，等当前生成结束后自动接上
+    if (sendingRef.current) return;
+    const next = queueRef.current[0];
+    if (next == null) return;
+    const myToken = ++queueCurrentTokenRef.current;
+    setQueueBoth(queueRef.current.slice(1));
+    setQueueCurrent(next);
+    setSuggestions([]);
+    let result: "plan" | "done" | "stopped";
+    try {
+      result = await runChat({ projectId, message: next }, next);
+    } catch {
+      clearQueueCurrent(myToken);
+      return;
+    }
+    clearQueueCurrent(myToken);
+    if (result === "done") {
+      void afterDone();
+      void continueQueue();
+    }
+  }
+
+  /** 生成成功结束：拉取下一步建议（失败静默，前端无建议即隐藏） */
+  async function afterDone() {
+    try {
+      const res = await fetch(`/api/suggest`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId }),
+      });
+      const data = (await res.json()) as {
+        suggestions?: { label: string; prompt: string }[];
+      };
+      setSuggestions(
+        Array.isArray(data.suggestions) ? data.suggestions.slice(0, 3) : [],
+      );
+    } catch {
+      // 建议是锦上添花，失败不打扰用户
+    }
+  }
+
+  /** 停止当前生成（服务端同步中止且不落库）；队列保留并暂停自动处理，用户可随时恢复 */
+  async function stopAll() {
+    if (!stream && !sendingRef.current && queueRef.current.length === 0) return;
+    if (stream || sendingRef.current) stoppedRef.current = true;
+    // 队列不清空：暂停自动处理，等待用户手动继续（队列为空时无需切暂停态）
+    if (queueRef.current.length > 0) setQueuePausedBoth(true);
+    setSuggestions([]);
+    try {
+      await fetch(`/api/chat/stop`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId }),
+      });
+    } catch {
+      // 停止请求失败也照常本地中止
+    }
+    abortRef.current?.abort();
+  }
+
+  function removeQueued(i: number) {
+    if (editingIdx === i) setEditingIdx(null);
+    setQueueBoth(queueRef.current.filter((_, j) => j !== i));
+  }
+
+  function clearQueue() {
+    setEditingIdx(null);
+    setQueueBoth([]);
+  }
+
+  function startEditQueued(i: number) {
+    setEditingIdx(i);
+    setEditText(queueRef.current[i]);
+  }
+
+  function saveEditQueued() {
+    if (editingIdx == null) return;
+    const text = editText.trim();
+    if (text) {
+      setQueueBoth(
+        queueRef.current.map((q, j) => (j === editingIdx ? text : q)),
+      );
+    }
+    setEditingIdx(null);
+  }
+
+  /** 复制用户消息到剪贴板，短暂显示「已复制」 */
+  async function copyUserMsg(id: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // 剪贴板 API 不可用时降级：临时 textarea + execCommand
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    setCopyOkId(id);
+    setTimeout(() => setCopyOkId((v) => (v === id ? null : v)), 1500);
+  }
+
+  function startEditMsg(id: string, text: string) {
+    setEditingMsgId(id);
+    setMsgEditText(text);
+  }
+
+  /** 编辑后的消息重新发送（生成中会自动加入队列） */
+  function resendEditedMsg() {
+    const text = msgEditText.trim();
+    if (!text || editingMsgId == null) return;
+    setEditingMsgId(null);
+    void send(text);
+  }
+
+  /** 仅当处理中行仍归本次生成所有时才清掉（插队换人后旧收尾不清新行） */
+  function clearQueueCurrent(token: number) {
+    if (queueCurrentTokenRef.current === token) {
+      queueCurrentTokenRef.current = 0;
+      setQueueCurrent(null);
+    }
+  }
+
+  /** 立即发送队列中的某条消息：必要时静默中止当前生成，该消息插队发送 */  async function sendQueuedNow(i: number) {
+    const msg = queueRef.current[i];
+    if (msg == null) return;
+    setQueueBoth(queueRef.current.filter((_, j) => j !== i));
+    const myToken = ++queueCurrentTokenRef.current;
+    setQueueCurrent(msg);
+    if (editingIdx === i) setEditingIdx(null);
+    if (stream || sendingRef.current) {
+      // 中止当前生成：服务端不落库，本地静默收场（不提示重发）
+      stoppedRef.current = true;
+      stopSilentRef.current = true;
+      try {
+        await fetch(`/api/chat/stop`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ projectId }),
+        });
+      } catch {
+        // 停止请求失败也照常本地中止
+      }
+      abortRef.current?.abort();
+      // 等旧请求完全收尾（finally 清理 sendingRef），避免两个生成互踩状态
+      for (let t = 0; t < 50 && sendingRef.current; t++) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      // 服务端循环最长 2s 轮询一次停止标记，多等 2.5s 确认旧循环已中止，
+      // 再发新请求（新请求开始时会清除标记，发太早旧循环会漏掉）
+      await new Promise((r) => setTimeout(r, 2500));
+    }
+    setSuggestions([]);
+    let result: "plan" | "done" | "stopped";
+    try {
+      // discardPending：被中止的那次生成不落库，其用户消息悬空在历史末尾，
+      // 服务端需注入忽略指令，防止模型把悬空请求当作待办顺手实现
+      result = await runChat({ projectId, message: msg, discardPending: true }, msg);
+    } catch {
+      clearQueueCurrent(myToken);
+      return;
+    }
+    clearQueueCurrent(myToken);
+    if (result === "done") {
+      void afterDone();
+      void continueQueue();
+    }
+  }
+
+  function togglePause() {
+    const v = !queuePausedRef.current;
+    setQueuePausedBoth(v);
+    if (!v) void continueQueue(); // 恢复后立即处理下一条
   }
 
   /** 批准实现方案（按当前勾选与补充内容）：进入构建阶段，服务端插入批准标记消息 */
@@ -325,12 +599,12 @@ export default function Workspace({ projectId }: Props) {
       planOptions.options.length >= 2
         ? planOptions.options.filter((_, i) => planSelections[i])
         : [];
-    const extra = planExtra.trim();
+    const extra = planExtraOn ? planExtra.trim() : "";
     const marker = extra
       ? `${APPROVAL_MARKER}\n补充：${extra}`
       : APPROVAL_MARKER;
     try {
-      await runChat(
+      const result = await runChat(
         {
           projectId,
           approvePlan: true,
@@ -340,6 +614,11 @@ export default function Workspace({ projectId }: Props) {
         marker,
         true,
       );
+      // 批准构建完成同样接上队列与建议（生成期间入队的消息继续处理）
+      if (result === "done") {
+        void afterDone();
+        void continueQueue();
+      }
     } catch {
       // 错误已在 runChat 中展示
     }
@@ -477,10 +756,64 @@ export default function Workspace({ projectId }: Props) {
             <IntroCard />
             {msgs.map((m) =>
               m.role === "user" ? (
-                <div key={m.id} className="flex justify-end">
-                  <div className="max-w-[85%] rounded-2xl rounded-br-sm bg-accent-soft px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap">
-                    {m.content}
-                  </div>
+                <div key={m.id} className="group flex flex-col items-end">
+                  {editingMsgId === m.id ? (
+                    <div className="w-[85%] space-y-1.5">
+                      <textarea
+                        ref={(el) => {
+                          // 聚焦并把光标定位到文本末尾（autoFocus 会停在开头）
+                          if (el) {
+                            el.focus();
+                            el.setSelectionRange(el.value.length, el.value.length);
+                          }
+                        }}
+                        value={msgEditText}
+                        onChange={(e) => setMsgEditText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") setEditingMsgId(null);
+                        }}
+                        rows={Math.min(6, msgEditText.split("\n").length + 1)}
+                        className="w-full resize-none rounded-2xl rounded-br-sm border border-violet-500/50 bg-accent-soft px-3.5 py-2.5 text-sm leading-relaxed outline-none"
+                      />
+                      <div className="flex justify-end gap-1.5">
+                        <button
+                          onClick={() => setEditingMsgId(null)}
+                          className="rounded-lg border px-2.5 py-1 text-xs text-neutral-400 transition hover:bg-white/5"
+                        >
+                          取消
+                        </button>
+                        <button
+                          onClick={resendEditedMsg}
+                          disabled={!msgEditText.trim()}
+                          className="rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          重新发送
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="max-w-[85%] rounded-2xl rounded-br-sm bg-accent-soft px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap">
+                        {m.content}
+                      </div>
+                      {!m.content.startsWith(APPROVAL_MARKER) && (
+                        <div className="mt-0.5 flex gap-0.5 text-[11px] text-neutral-600 opacity-0 transition group-hover:opacity-100">
+                          <button
+                            onClick={() => void copyUserMsg(m.id, m.content)}
+                            className="rounded px-1.5 py-0.5 transition hover:bg-white/10 hover:text-neutral-300"
+                          >
+                            {copyOkId === m.id ? "已复制" : "复制"}
+                          </button>
+                          <button
+                            onClick={() => startEditMsg(m.id, m.content)}
+                            className="rounded px-1.5 py-0.5 transition hover:bg-white/10 hover:text-neutral-300"
+                          >
+                            编辑
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
               ) : pendingApproval && planOptions && m.id === lastMsg?.id ? (
                 <PlanApprovalCard
@@ -490,14 +823,30 @@ export default function Workspace({ projectId }: Props) {
                   selections={planSelections}
                   countdown={approvalLeft}
                   extra={planExtra}
-                  onToggle={(i) =>
+                  extraOn={planExtraOn}
+                  onToggle={(i) => {
+                    setPlanTimerStopped(true);
                     setPlanSelections((s) =>
                       s.map((v, j) => (j === i ? !v : v)),
-                    )
-                  }
-                  onExtra={setPlanExtra}
+                    );
+                  }}
+                  onSelectAll={(all) => {
+                    setPlanTimerStopped(true);
+                    setPlanSelections((s) => s.map(() => all));
+                  }}
+                  onExtraToggle={() => {
+                    setPlanTimerStopped(true);
+                    setPlanExtraOn((v) => !v);
+                  }}
+                  onExtra={(v) => {
+                    setPlanExtra(v);
+                    if (v) {
+                      // 输入补充内容视为要带上：自动勾选开关，并取消倒计时
+                      setPlanExtraOn(true);
+                      setPlanTimerStopped(true);
+                    }
+                  }}
                   onApprove={() => void approveNow()}
-                  onReplan={() => void send("重新制定一份实现方案")}
                 />
               ) : (
                 <AgentMessage key={m.id} msg={m} artifacts={artifacts} />
@@ -507,7 +856,11 @@ export default function Workspace({ projectId }: Props) {
             {stream && (
               <div className="space-y-2">
                 <AgentHeader
-                  label={stream.planApproved ? "正在生成应用…" : "正在制定实现方案…"}
+                  label={
+                    stream.planApproved || currentVersion != null
+                      ? "正在生成应用…"
+                      : "正在制定实现方案…"
+                  }
                 />
                 <StepsTimeline stream={stream} />
                 {!stream.writingCode && stream.plan && (
@@ -515,18 +868,8 @@ export default function Workspace({ projectId }: Props) {
                     {stream.plan}
                   </p>
                 )}
-                {stream.writingCode && (
-                  <div className="rounded-xl border bg-surface p-3">
-                    <div className="mb-1.5 flex items-center gap-2 font-mono text-[11px] text-neutral-500">
-                      <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-violet-400" />
-                      index.html · {stream.code.split("\n").length} 行
-                    </div>
-                    <pre className="max-h-40 overflow-hidden font-mono text-[11px] leading-4 break-all whitespace-pre-wrap text-neutral-400">
-                      {stream.code.slice(-600) || "…"}
-                    </pre>
-                  </div>
-                )}
-                {!stream.plan && !stream.code && (
+                {stream.writingCode && <StreamingCode files={stream.files} />}
+                {!stream.plan && stream.files.length === 0 && (
                   <div className="flex gap-1 px-1">
                     <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
                     <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
@@ -549,7 +892,7 @@ export default function Workspace({ projectId }: Props) {
 
             {staleGeneration && (
               <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-300">
-                上一次生成未完成（服务端超时或连接中断）。请把需求重新发送一次重试；若反复失败，可试试更简短的需求描述。
+                上一次生成未完成（已手动停止，或服务端超时/连接中断）。请把需求重新发送一次重试；若反复失败，可试试更简短的需求描述。
               </div>
             )}
 
@@ -563,6 +906,152 @@ export default function Workspace({ projectId }: Props) {
 
           {/* 输入框 */}
           <div className="border-t p-3">
+            {/* 下一步建议：生成结束后出现，点击填充完整指令到输入框 */}
+            {suggestions.length > 0 && !stream && (
+              <div className="mb-2 flex flex-wrap gap-1.5">
+                <span className="py-1 text-[11px] text-neutral-600">下一步：</span>
+                {suggestions.map((s, i) => (
+                  <button
+                    key={i}
+                    onClick={() => setInput(s.prompt)}
+                    className="rounded-full border px-2.5 py-1 text-xs text-neutral-300 transition hover:border-violet-500/50 hover:text-violet-200"
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            {/* 消息队列面板：生成中发送的消息在此排队，可移除/暂停/清空/收起 */}
+            {(queue.length > 0 || queueCurrent != null) && (
+              <div className="mb-2 overflow-hidden rounded-xl border bg-surface text-xs">
+                <div
+                  onClick={() => setQueueOpen(!queueOpen)}
+                  className="flex cursor-pointer items-center gap-2 px-3 py-1.5 text-neutral-300 select-none hover:bg-white/5"
+                >
+                  <span className="text-neutral-500">{queueOpen ? "▾" : "▸"}</span>
+                  <span>消息队列（{queue.length + (queueCurrent != null ? 1 : 0)}）</span>
+                  {queuePaused && (
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                      已暂停
+                    </span>
+                  )}
+                  {!queuePaused && stream && (
+                    <span className="hidden text-[10px] text-neutral-600 sm:inline">
+                      当前生成结束后自动依次发送
+                    </span>
+                  )}
+                  <span className="ml-auto flex items-center gap-1">
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        togglePause();
+                      }}
+                      className="rounded px-1.5 py-0.5 text-[11px] text-neutral-400 hover:bg-white/10 hover:text-neutral-200"
+                    >
+                      {queuePaused ? "▶ 继续" : "⏸ 暂停"}
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        clearQueue();
+                      }}
+                      className="rounded px-1.5 py-0.5 text-[11px] text-neutral-400 hover:bg-white/10 hover:text-red-300"
+                    >
+                      ✕ 清空
+                    </button>
+                  </span>
+                </div>
+                {queueOpen && (
+                  <div className="border-t px-3 py-1">
+                    {queueCurrent != null && (
+                      <div className="flex items-center gap-2 py-1 text-neutral-300">
+                        <span className="shrink-0 animate-pulse text-violet-400">⟳</span>
+                        <span className="min-w-0 flex-1 truncate">{queueCurrent}</span>
+                        <span className="shrink-0 text-[10px] text-neutral-500">
+                          处理中…
+                        </span>
+                      </div>
+                    )}
+                    {queue.map((q, i) => (
+                      <div
+                        key={i}
+                        className="flex items-center gap-2 py-1 text-neutral-400"
+                      >
+                        {editingIdx === i ? (
+                          <>
+                            <span className="shrink-0 text-neutral-600">
+                              {i + 1}.
+                            </span>
+                            <input
+                              ref={(el) => {
+                                // 聚焦并把光标定位到文本末尾（autoFocus 会停在开头）
+                                if (el) {
+                                  el.focus();
+                                  el.setSelectionRange(el.value.length, el.value.length);
+                                }
+                              }}
+                              value={editText}
+                              onChange={(e) => setEditText(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  saveEditQueued();
+                                } else if (e.key === "Escape") {
+                                  setEditingIdx(null);
+                                }
+                              }}
+                              className="min-w-0 flex-1 rounded border border-violet-500/50 bg-transparent px-1.5 py-0.5 text-xs text-neutral-200 outline-none"
+                            />
+                            <button
+                              onClick={saveEditQueued}
+                              title="保存修改"
+                              className="shrink-0 rounded px-1 text-violet-300 hover:bg-white/10"
+                            >
+                              ✓
+                            </button>
+                            <button
+                              onClick={() => setEditingIdx(null)}
+                              title="取消编辑"
+                              className="shrink-0 rounded px-1 text-neutral-600 hover:bg-white/10 hover:text-neutral-300"
+                            >
+                              ✕
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <span className="shrink-0 text-neutral-600">
+                              {i + 1}.
+                            </span>
+                            <span className="min-w-0 flex-1 truncate">{q}</span>
+                            <button
+                              onClick={() => startEditQueued(i)}
+                              title="修改"
+                              className="shrink-0 rounded px-1 text-neutral-600 hover:bg-white/10 hover:text-neutral-200"
+                            >
+                              ✎
+                            </button>
+                            <button
+                              onClick={() => void sendQueuedNow(i)}
+                              title="中止当前生成并立即发送这条"
+                              className="shrink-0 rounded px-1 text-neutral-600 hover:bg-white/10 hover:text-violet-300"
+                            >
+                              ⚡
+                            </button>
+                            <button
+                              onClick={() => removeQueued(i)}
+                              title="移除"
+                              className="shrink-0 rounded px-1 text-neutral-600 hover:bg-white/10 hover:text-red-300"
+                            >
+                              ✕
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             <div className="rounded-xl border bg-surface p-2 transition focus-within:border-violet-500/60">
               <textarea
                 value={input}
@@ -575,21 +1064,42 @@ export default function Workspace({ projectId }: Props) {
                 }}
                 rows={2}
                 placeholder={
-                  currentVersion == null
-                    ? "描述你想创建的应用…"
-                    : "描述要修改的地方，继续迭代…"
+                  stream
+                    ? "生成中，发送将加入队列…"
+                    : currentVersion == null
+                      ? "描述你想创建的应用…"
+                      : "描述要修改的地方，继续迭代…"
                 }
                 className="max-h-32 w-full resize-none bg-transparent px-1.5 py-1 text-sm outline-none placeholder:text-neutral-600"
-                disabled={!!stream}
               />
               <div className="flex justify-end px-1 pt-1">
-                <button
-                  onClick={() => send(input)}
-                  disabled={!input.trim() || !!stream}
-                  className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  {stream ? "生成中…" : currentVersion == null ? "生成应用" : "发送"}
-                </button>
+                {(() => {
+                  // 动态按钮：生成中空输入=停止图标（点击中止当前生成，队列保留并暂停）；
+                  // 生成中有输入=发送图标（点击/回车入队）；空闲时=普通发送
+                  const generating = !!stream;
+                  const canStop = generating && !input.trim();
+                  const title = canStop
+                    ? "停止当前生成（队列保留并暂停）"
+                    : generating
+                      ? "发送并加入队列"
+                      : currentVersion == null
+                        ? "生成应用"
+                        : "发送";
+                  return (
+                    <button
+                      onClick={() => (canStop ? setStopConfirmOpen(true) : send(input))}
+                      title={title}
+                      disabled={!generating && !input.trim()}
+                      className={`flex h-8 w-9 items-center justify-center rounded-lg text-sm transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                        canStop
+                          ? "bg-red-500/90 text-white hover:bg-red-500"
+                          : "bg-accent text-white hover:opacity-90"
+                      }`}
+                    >
+                      {canStop ? "⏹" : "➤"}
+                    </button>
+                  );
+                })()}
               </div>
             </div>
           </div>
@@ -668,9 +1178,9 @@ export default function Workspace({ projectId }: Props) {
           </div>
           <div className={`min-h-0 flex-1 ${tab === "code" ? "" : "hidden"}`}>
             {stream ? (
-              // 生成流式期间：实时滚动展示正在生成的代码
+              // 生成流式期间：实时滚动展示正在编写的文件
               <pre className="h-full overflow-auto p-4 font-mono text-xs leading-5 break-all whitespace-pre-wrap text-neutral-300">
-                {stream.code ||
+                {stream.files[stream.files.length - 1]?.code ||
                   (stream.planApproved
                     ? "等待代码输出…"
                     : "方案制定中，确认后开始编写代码…")}
@@ -681,6 +1191,7 @@ export default function Workspace({ projectId }: Props) {
                 projectId={projectId}
                 html={shownArtifact.html}
                 version={shownVersion}
+                files={shownArtifact.files}
                 wiki={shownArtifact.wiki}
                 metaFiles={metaFiles}
                 onDirtyChange={handleDirtyChange}
@@ -692,6 +1203,41 @@ export default function Workspace({ projectId }: Props) {
           </div>
         </section>
       </div>
+
+      {/* 停止确认对话框：误触防护，确认后才中止当前生成 */}
+      {stopConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
+          onClick={() => setStopConfirmOpen(false)}
+        >
+          <div
+            className="w-80 rounded-xl border border-neutral-800 bg-neutral-900 p-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="text-sm font-medium text-neutral-100">停止当前生成？</div>
+            <div className="mt-1.5 text-xs leading-5 text-neutral-500">
+              正在进行的生成将被中止且不保存结果；队列会保留并暂停，可随时点「继续」恢复。
+            </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                onClick={() => setStopConfirmOpen(false)}
+                className="rounded-lg px-3 py-1.5 text-xs text-neutral-400 transition hover:bg-white/5 hover:text-neutral-200"
+              >
+                取消
+              </button>
+              <button
+                onClick={() => {
+                  setStopConfirmOpen(false);
+                  void stopAll();
+                }}
+                className="rounded-lg bg-red-500/90 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-red-500"
+              >
+                停止生成
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -710,53 +1256,55 @@ function IntroCard() {
   );
 }
 
-/** 方案批准卡片：概述 + 3 个可勾选条目 + 补充输入 + 倒计时自动批准 */
+/** 方案批准卡片：概述 + 3 个可勾选条目 + 补充输入 + 批准按钮倒计时自动批准 */
 function PlanApprovalCard({
   intro,
   options,
   selections,
   countdown,
   extra,
+  extraOn,
   onToggle,
+  onSelectAll,
+  onExtraToggle,
   onExtra,
   onApprove,
-  onReplan,
 }: {
   intro: string;
   options: string[];
   selections: boolean[];
   countdown: number | null;
   extra: string;
+  /** 补充要求开关：默认不勾选，勾选后补充内容才随批准带上 */
+  extraOn: boolean;
   onToggle: (i: number) => void;
+  /** 全选/全不选：一键切换所有方案条目的勾选状态 */
+  onSelectAll: (all: boolean) => void;
+  onExtraToggle: () => void;
   onExtra: (v: string) => void;
   onApprove: () => void;
-  onReplan: () => void;
 }) {
   const noneSelected = options.length >= 2 && !selections.some(Boolean);
+  const allSelected = options.length >= 2 && selections.every(Boolean);
   return (
     <div className="space-y-2.5 rounded-xl border border-violet-500/40 bg-violet-500/5 p-3">
       <div className="flex items-center gap-2 text-xs font-medium text-violet-300">
         <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-violet-400" />
         实现方案待确认
-        {countdown != null && (
-          <span className="ml-auto font-mono text-[11px] text-neutral-500">
-            ⏱ {countdown}s 后自动开始
-          </span>
-        )}
       </div>
-      {countdown != null && (
-        <div className="h-0.5 overflow-hidden rounded-full bg-neutral-800">
-          <div
-            className="h-full bg-violet-500/70 transition-[width] duration-1000 ease-linear"
-            style={{ width: `${Math.max(0, (countdown / PLAN_COUNTDOWN_SEC) * 100)}%` }}
-          />
-        </div>
-      )}
       {options.length >= 2 ? (
         <>
           {intro && (
             <p className="text-xs leading-relaxed text-neutral-400">{intro}</p>
           )}
+          <div className="flex items-center justify-end">
+            <button
+              onClick={() => onSelectAll(!allSelected)}
+              className="rounded px-1.5 py-0.5 text-[11px] text-violet-300/80 transition hover:bg-violet-500/10 hover:text-violet-200"
+            >
+              {allSelected ? "全不选" : "全选"}
+            </button>
+          </div>
           <div className="space-y-1.5">
             {options.map((opt, i) => (
               <button
@@ -787,35 +1335,42 @@ function PlanApprovalCard({
           {intro}
         </p>
       )}
-      <input
-        value={extra}
-        onChange={(e) => onExtra(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            onApprove();
-          }
-        }}
-        placeholder="补充要求（可选），如：整体用暖色调…"
-        className="w-full rounded-lg border bg-surface px-2.5 py-1.5 text-xs outline-none placeholder:text-neutral-600 focus:border-violet-500/60"
-      />
-      <div className="flex gap-2">
+      <div className="flex items-center gap-2">
         <button
-          onClick={onApprove}
-          disabled={noneSelected}
-          className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+          onClick={onExtraToggle}
+          title="勾选后补充内容随批准带上；输入内容会自动勾选"
+          className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border text-[9px] transition ${
+            extraOn
+              ? "border-violet-400 bg-violet-500/30 text-violet-200"
+              : "border-neutral-600 hover:border-neutral-500"
+          }`}
         >
-          ✓ 批准并开始生成
+          {extraOn ? "✓" : ""}
         </button>
-        <button
-          onClick={onReplan}
-          className="rounded-lg border px-3 py-1.5 text-xs text-neutral-300 transition hover:bg-white/5"
-        >
-          ↻ 重新规划
-        </button>
+        <input
+          value={extra}
+          onChange={(e) => onExtra(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              onApprove();
+            }
+          }}
+          placeholder="补充要求（可选），如：整体用暖色调…"
+          className="w-full rounded-lg border bg-surface px-2.5 py-1.5 text-xs outline-none placeholder:text-neutral-600 focus:border-violet-500/60"
+        />
       </div>
+      <button
+        onClick={onApprove}
+        disabled={noneSelected}
+        className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        {countdown != null
+          ? `批准（${Math.max(0, countdown)}s 后自动）`
+          : "批准"}
+      </button>
       <p className="text-[11px] text-neutral-600">
-        取消勾选可去掉不想要的功能；也可以直接在下方输入修改意见，智能体会重新出方案。
+        60s 内无操作将按当前勾选自动批准；勾选条目或输入补充内容会取消倒计时，改为手动批准。取消勾选可去掉不想要的功能；补充要求需勾选输入框左侧的开关才会生效。
       </p>
     </div>
   );
@@ -845,7 +1400,14 @@ function AgentMessage({ msg, artifacts }: { msg: MessageDTO; artifacts: Artifact
       />
       {msg.artifactVersion != null && (
         <DoneStepsTimeline
-          lines={art ? art.html.split("\n").length : null}
+          lines={
+            art
+              ? art.files
+                ? art.files.reduce((n, f) => n + f.content.split("\n").length, 0)
+                : art.html.split("\n").length
+              : null
+          }
+          fileCount={art?.files?.length ?? null}
           version={msg.artifactVersion}
         />
       )}
@@ -861,7 +1423,8 @@ type StepItem = { label: string; state: StepState; note?: string };
 
 /** 生成步骤时间线（进行中）：状态完全由现有 stream state 推导，不加新协议 */
 function StepsTimeline({ stream }: { stream: StreamState }) {
-  const codeStarted = stream.writingCode || stream.code.length > 0;
+  const codeStarted = stream.writingCode || stream.files.length > 0;
+  const cur = stream.files[stream.files.length - 1];
   const steps: StepItem[] = [
     {
       label: "理解需求",
@@ -884,8 +1447,10 @@ function StepsTimeline({ stream }: { stream: StreamState }) {
     {
       label: "编写代码",
       state: codeStarted ? "active" : "wait",
-      note: stream.writingCode
-        ? `index.html · ${stream.code.split("\n").length} 行`
+      note: cur
+        ? cur.done
+          ? `已完成 ${stream.files.length} 个文件`
+          : `正在编写 ${cur.path}`
         : undefined,
     },
     { label: "保存版本", state: "wait" },
@@ -893,12 +1458,46 @@ function StepsTimeline({ stream }: { stream: StreamState }) {
   return <StepList steps={steps} />;
 }
 
+/** 流式编写中的文件清单（完成的打 ✓）+ 当前文件尾部实时预览 */
+function StreamingCode({ files }: { files: StreamFile[] }) {
+  const cur = files[files.length - 1];
+  return (
+    <div className="rounded-xl border bg-surface p-3">
+      <div className="mb-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px]">
+        {files.map((f, i) => (
+          <span
+            key={`${f.path}-${i}`}
+            className={f.done ? "text-neutral-600" : "text-violet-300"}
+          >
+            {f.done ? "✓" : "✎"} {f.path}
+          </span>
+        ))}
+      </div>
+      {cur && (
+        <>
+          <div className="mb-1.5 flex items-center gap-2 font-mono text-[11px] text-neutral-500">
+            {!cur.done && (
+              <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-violet-400" />
+            )}
+            {cur.path} · {cur.code.split("\n").length} 行
+          </div>
+          <pre className="max-h-40 overflow-hidden font-mono text-[11px] leading-4 break-all whitespace-pre-wrap text-neutral-400">
+            {cur.code.slice(-600) || "…"}
+          </pre>
+        </>
+      )}
+    </div>
+  );
+}
+
 /** 生成步骤时间线（完成后）：随消息永久保留，对应 atoms.dev 的"已处理 N 步" */
 function DoneStepsTimeline({
   lines,
+  fileCount,
   version,
 }: {
   lines: number | null;
+  fileCount: number | null;
   version: number;
 }) {
   const steps: StepItem[] = [
@@ -907,7 +1506,12 @@ function DoneStepsTimeline({
     {
       label: "编写代码",
       state: "done",
-      note: lines != null ? `index.html · ${lines} 行` : undefined,
+      note:
+        lines == null
+          ? undefined
+          : fileCount
+            ? `${fileCount} 个文件 · ${lines} 行`
+            : `index.html · ${lines} 行`,
     },
     { label: "保存版本", state: "done", note: `已保存为版本 v${version}` },
   ];
