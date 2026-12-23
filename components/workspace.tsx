@@ -1,10 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import type { ArtifactDTO, MessageDTO, ProjectDTO } from "@/lib/types";
 import { StreamParser } from "@/lib/parse";
+import { buildMetaFiles } from "@/lib/meta";
 import CodePanel from "@/components/code-panel";
 
 type Props = { projectId: string };
@@ -254,6 +255,12 @@ export default function Workspace({ projectId }: Props) {
 
   const shownVersion = previewVersion ?? currentVersion;
   const shownArtifact = artifacts.find((a) => a.version === shownVersion);
+
+  // .atomforge/ 元数据从当前对话与版本派生，随消息/版本变化自动更新
+  const metaFiles = useMemo(
+    () => buildMetaFiles(project, msgs, artifacts),
+    [project, msgs, artifacts],
+  );
 
   // 代码面板保存成功：与生成完成一致，刷新后自动切到预览
   const handleSaved = useCallback(
@@ -523,6 +530,7 @@ export default function Workspace({ projectId }: Props) {
                 html={shownArtifact.html}
                 version={shownVersion}
                 wiki={shownArtifact.wiki}
+                metaFiles={metaFiles}
                 onDirtyChange={handleDirtyChange}
                 onSaved={handleSaved}
               />
