@@ -35,8 +35,8 @@ function versionRows(
   let pendingReq: string | null = null;
   for (const m of msgs) {
     if (m.role === "user") {
-      // 批准方案的标记消息不算需求，避免覆盖前面的真实需求备注
-      if (m.content !== APPROVAL_MARKER) pendingReq = m.content;
+      // 批准方案的标记消息不算需求（可能带"补充：…"后缀），避免覆盖前面的真实需求备注
+      if (!m.content.startsWith(APPROVAL_MARKER)) pendingReq = m.content;
       continue;
     }
     if (m.artifactVersion == null) continue;

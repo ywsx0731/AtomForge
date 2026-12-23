@@ -20,6 +20,10 @@ export async function POST(req: Request) {
     projectId?: string;
     message?: string;
     approvePlan?: boolean;
+    /** 用户在批准卡片中勾选的方案条目（构建阶段只实现选中项） */
+    selectedOptions?: string[];
+    /** 用户批准时附加的补充要求 */
+    extra?: string;
   };
   const projectId = body.projectId;
   const userText = body.message?.trim();
@@ -100,12 +104,17 @@ export async function POST(req: Request) {
     approvedPlan = planMsg.content;
   }
 
-  // 记录用户消息（批准动作用一条标记消息，便于刷新后区分"等待批准"与"构建中"）
+  // 记录用户消息（批准动作用一条标记消息，便于刷新后区分"等待批准"与"构建中"；
+  // 带补充要求时追加在标记后，meta 派生会按前缀跳过）
+  const extraText = body.extra?.trim() ?? "";
+  const approvalText = extraText
+    ? `${APPROVAL_MARKER}\n补充：${extraText}`
+    : APPROVAL_MARKER;
   await db.insert(messages).values({
     id: nanoid(16),
     projectId,
     role: "user",
-    content: userText ?? APPROVAL_MARKER,
+    content: userText ?? approvalText,
     createdAt: Math.floor(Date.now() / 1000),
   });
 
@@ -148,7 +157,16 @@ export async function POST(req: Request) {
   }
 
   if (buildPhase) {
-    llmMessages.push({ role: "system", content: APPROVED_PLAN_INSTRUCTION });
+    // 有勾选条目时只实现选中项；未携带勾选信息则按整份方案实现
+    const chosen = (body.selectedOptions ?? [])
+      .map((s) => s.trim())
+      .filter(Boolean);
+    llmMessages.push({
+      role: "system",
+      content: chosen.length
+        ? `上面的实现方案已经用户确认。用户从方案中选定了以下条目：\n${chosen.map((s) => `- ${s}`).join("\n")}\n请严格按照选定的条目直接开始输出：先输出完整的 \`\`\`html 代码块，再输出 \`\`\`wiki 文档代码块。不要实现未选定的条目，不要再重复或修改实现方案，也不要输出任何计划文字。`
+        : APPROVED_PLAN_INSTRUCTION,
+    });
   }
 
   // 流式转发给客户端，同时累积完整输出用于落库

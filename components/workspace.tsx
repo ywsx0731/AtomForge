@@ -37,6 +37,32 @@ async function copyText(text: string) {
   }
 }
 
+/** 方案确认倒计时（秒），归零自动按当前勾选批准 */
+const PLAN_COUNTDOWN_SEC = 60;
+
+/**
+ * 解析方案消息为「概述 + 3 个可勾选条目」。
+ * PLAN_PROMPT 约定格式：第一行概述，随后 "1. xxx" 编号行；
+ * 解析不出条目时整体作为概述展示（退化为整份确认）。
+ */
+function parsePlanOptions(content: string): { intro: string; options: string[] } {
+  const lines = content
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const options: string[] = [];
+  const introLines: string[] = [];
+  for (const line of lines) {
+    const m = line.match(/^\d+[.、)）]\s*(.+)$/);
+    if (m) options.push(m[1]);
+    else introLines.push(line);
+  }
+  // 少于 2 条说明模型没按格式输出，不提供勾选
+  return options.length >= 2
+    ? { intro: introLines.join("\n"), options }
+    : { intro: content, options: [] };
+}
+
 export default function Workspace({ projectId }: Props) {
   const searchParams = useSearchParams();
 
@@ -149,6 +175,38 @@ export default function Workspace({ projectId }: Props) {
     lastMsg?.role === "assistant" &&
     lastMsg.artifactVersion == null;
 
+  // 待确认方案的「概述 + 可勾选条目」（按消息 id 缓存，避免无关刷新重置勾选）
+  const planOptions = useMemo(() => {
+    if (!pendingApproval || !lastMsg) return null;
+    return parsePlanOptions(lastMsg.content);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingApproval, lastMsg?.id]);
+
+  // 勾选状态与补充要求：新方案出来时重置（默认全选）
+  const [planSelections, setPlanSelections] = useState<boolean[]>([]);
+  const [planExtra, setPlanExtra] = useState("");
+  useEffect(() => {
+    if (planOptions) {
+      setPlanSelections(planOptions.options.map(() => true));
+      setPlanExtra("");
+    }
+  }, [planOptions]);
+
+  // 批准倒计时：卡片出现后 60s 归零，自动按当前勾选与补充内容批准
+  const [approvalLeft, setApprovalLeft] = useState<number | null>(null);
+  useEffect(() => {
+    if (!pendingApproval) {
+      setApprovalLeft(null);
+      return;
+    }
+    setApprovalLeft(PLAN_COUNTDOWN_SEC);
+    const timer = setInterval(
+      () => setApprovalLeft((s) => (s == null ? null : s - 1)),
+      1000,
+    );
+    return () => clearInterval(timer);
+  }, [pendingApproval, lastMsg?.id]);
+
   /**
    * 与 /api/chat 的流式交互（发送需求与批准方案共用）：
    * 处理 SSE 事件，成功后刷新数据；普通生成完成会切到预览。
@@ -260,15 +318,41 @@ export default function Workspace({ projectId }: Props) {
     await runChat({ projectId, message: content }, content);
   }
 
-  /** 批准实现方案：进入构建阶段（服务端会插入一条批准标记的用户消息） */
-  async function approvePlan() {
-    if (stream || sendingRef.current) return;
+  /** 批准实现方案（按当前勾选与补充内容）：进入构建阶段，服务端插入批准标记消息 */
+  async function approveNow() {
+    if (stream || sendingRef.current || !planOptions) return;
+    const selected =
+      planOptions.options.length >= 2
+        ? planOptions.options.filter((_, i) => planSelections[i])
+        : [];
+    const extra = planExtra.trim();
+    const marker = extra
+      ? `${APPROVAL_MARKER}\n补充：${extra}`
+      : APPROVAL_MARKER;
     try {
-      await runChat({ projectId, approvePlan: true }, APPROVAL_MARKER, true);
+      await runChat(
+        {
+          projectId,
+          approvePlan: true,
+          selectedOptions: selected,
+          extra: extra || undefined,
+        },
+        marker,
+        true,
+      );
     } catch {
       // 错误已在 runChat 中展示
     }
   }
+
+  // 倒计时归零：自动批准（手动点击同一入口）
+  useEffect(() => {
+    if (approvalLeft != null && approvalLeft <= 0) {
+      setApprovalLeft(null);
+      void approveNow();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [approvalLeft]);
 
   async function rollback(version: number) {
     if (!project) return;
@@ -398,41 +482,26 @@ export default function Workspace({ projectId }: Props) {
                     {m.content}
                   </div>
                 </div>
-              ) : (
-                <AgentMessage
+              ) : pendingApproval && planOptions && m.id === lastMsg?.id ? (
+                <PlanApprovalCard
                   key={m.id}
-                  msg={m}
-                  artifacts={artifacts}
-                  pending={pendingApproval && m.id === lastMsg?.id}
+                  intro={planOptions.intro}
+                  options={planOptions.options}
+                  selections={planSelections}
+                  countdown={approvalLeft}
+                  extra={planExtra}
+                  onToggle={(i) =>
+                    setPlanSelections((s) =>
+                      s.map((v, j) => (j === i ? !v : v)),
+                    )
+                  }
+                  onExtra={setPlanExtra}
+                  onApprove={() => void approveNow()}
+                  onReplan={() => void send("重新制定一份实现方案")}
                 />
+              ) : (
+                <AgentMessage key={m.id} msg={m} artifacts={artifacts} />
               ),
-            )}
-
-            {/* 批准卡片：方案已出，等待用户确认后才开始写代码 */}
-            {pendingApproval && lastMsg && (
-              <div className="space-y-2 rounded-xl border border-violet-500/40 bg-violet-500/5 p-3">
-                <div className="flex items-center gap-2 text-xs font-medium text-violet-300">
-                  <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-violet-400" />
-                  实现方案待确认
-                </div>
-                <p className="text-xs leading-relaxed text-neutral-500">
-                  确认后智能体将按此方案生成应用；也可以直接在下方输入修改意见，智能体会重新出方案。
-                </p>
-                <div className="flex gap-2">
-                  <button
-                    onClick={approvePlan}
-                    className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white transition hover:opacity-90"
-                  >
-                    ✓ 批准并开始生成
-                  </button>
-                  <button
-                    onClick={() => send("重新制定一份实现方案")}
-                    className="rounded-lg border px-3 py-1.5 text-xs text-neutral-300 transition hover:bg-white/5"
-                  >
-                    ↻ 重新规划
-                  </button>
-                </div>
-              </div>
             )}
 
             {stream && (
@@ -641,6 +710,117 @@ function IntroCard() {
   );
 }
 
+/** 方案批准卡片：概述 + 3 个可勾选条目 + 补充输入 + 倒计时自动批准 */
+function PlanApprovalCard({
+  intro,
+  options,
+  selections,
+  countdown,
+  extra,
+  onToggle,
+  onExtra,
+  onApprove,
+  onReplan,
+}: {
+  intro: string;
+  options: string[];
+  selections: boolean[];
+  countdown: number | null;
+  extra: string;
+  onToggle: (i: number) => void;
+  onExtra: (v: string) => void;
+  onApprove: () => void;
+  onReplan: () => void;
+}) {
+  const noneSelected = options.length >= 2 && !selections.some(Boolean);
+  return (
+    <div className="space-y-2.5 rounded-xl border border-violet-500/40 bg-violet-500/5 p-3">
+      <div className="flex items-center gap-2 text-xs font-medium text-violet-300">
+        <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-violet-400" />
+        实现方案待确认
+        {countdown != null && (
+          <span className="ml-auto font-mono text-[11px] text-neutral-500">
+            ⏱ {countdown}s 后自动开始
+          </span>
+        )}
+      </div>
+      {countdown != null && (
+        <div className="h-0.5 overflow-hidden rounded-full bg-neutral-800">
+          <div
+            className="h-full bg-violet-500/70 transition-[width] duration-1000 ease-linear"
+            style={{ width: `${Math.max(0, (countdown / PLAN_COUNTDOWN_SEC) * 100)}%` }}
+          />
+        </div>
+      )}
+      {options.length >= 2 ? (
+        <>
+          {intro && (
+            <p className="text-xs leading-relaxed text-neutral-400">{intro}</p>
+          )}
+          <div className="space-y-1.5">
+            {options.map((opt, i) => (
+              <button
+                key={i}
+                onClick={() => onToggle(i)}
+                className={`flex w-full items-start gap-2 rounded-lg border px-2.5 py-2 text-left text-xs leading-relaxed transition ${
+                  selections[i]
+                    ? "border-violet-500/50 bg-violet-500/10 text-neutral-200"
+                    : "border-neutral-800 text-neutral-500 hover:border-neutral-700"
+                }`}
+              >
+                <span
+                  className={`mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border text-[9px] ${
+                    selections[i]
+                      ? "border-violet-400 bg-violet-500/30 text-violet-200"
+                      : "border-neutral-600"
+                  }`}
+                >
+                  {selections[i] ? "✓" : ""}
+                </span>
+                {opt}
+              </button>
+            ))}
+          </div>
+        </>
+      ) : (
+        <p className="text-sm leading-relaxed whitespace-pre-wrap text-neutral-300">
+          {intro}
+        </p>
+      )}
+      <input
+        value={extra}
+        onChange={(e) => onExtra(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            onApprove();
+          }
+        }}
+        placeholder="补充要求（可选），如：整体用暖色调…"
+        className="w-full rounded-lg border bg-surface px-2.5 py-1.5 text-xs outline-none placeholder:text-neutral-600 focus:border-violet-500/60"
+      />
+      <div className="flex gap-2">
+        <button
+          onClick={onApprove}
+          disabled={noneSelected}
+          className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          ✓ 批准并开始生成
+        </button>
+        <button
+          onClick={onReplan}
+          className="rounded-lg border px-3 py-1.5 text-xs text-neutral-300 transition hover:bg-white/5"
+        >
+          ↻ 重新规划
+        </button>
+      </div>
+      <p className="text-[11px] text-neutral-600">
+        取消勾选可去掉不想要的功能；也可以直接在下方输入修改意见，智能体会重新出方案。
+      </p>
+    </div>
+  );
+}
+
 function AgentHeader({ label }: { label: string }) {
   return (
     <div className="flex items-center gap-2 text-xs font-medium text-violet-300">
@@ -652,16 +832,7 @@ function AgentHeader({ label }: { label: string }) {
   );
 }
 
-function AgentMessage({
-  msg,
-  artifacts,
-  pending = false,
-}: {
-  msg: MessageDTO;
-  artifacts: ArtifactDTO[];
-  /** 无版本的方案消息且正等待用户批准 */
-  pending?: boolean;
-}) {
+function AgentMessage({ msg, artifacts }: { msg: MessageDTO; artifacts: ArtifactDTO[] }) {
   const art = artifacts.find((a) => a.version === msg.artifactVersion);
   return (
     <div className="space-y-2">
@@ -669,9 +840,7 @@ function AgentMessage({
         label={
           msg.artifactVersion
             ? `已完成 · 版本 v${msg.artifactVersion} · 已处理 4 步`
-            : pending
-              ? "实现方案（待确认）"
-              : "AtomForge"
+            : "AtomForge"
         }
       />
       {msg.artifactVersion != null && (
