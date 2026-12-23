@@ -47,6 +47,15 @@ export async function POST(req: Request, { params }: Params) {
     return NextResponse.json({ error: "index.html 内容为空" }, { status: 400 });
   }
 
+  // 文档不随手动编辑改动：从基准版本沿用 .wiki.md
+  const baseVersion = body.baseVersion;
+  const [base] = baseVersion
+    ? await db
+        .select({ wiki: artifacts.wiki })
+        .from(artifacts)
+        .where(and(eq(artifacts.projectId, id), eq(artifacts.version, baseVersion)))
+    : [];
+
   const [maxArt] = await db
     .select({ v: artifacts.version })
     .from(artifacts)
@@ -58,7 +67,7 @@ export async function POST(req: Request, { params }: Params) {
   const baseNote = body.baseVersion ? `基于 v${body.baseVersion}` : "基于最新版本";
 
   await db.batch([
-    db.insert(artifacts).values({ id: nanoid(16), projectId: id, version, html, createdAt: now }),
+    db.insert(artifacts).values({ id: nanoid(16), projectId: id, version, html, wiki: base?.wiki ?? null, createdAt: now }),
     db.insert(messages).values({
       id: nanoid(16),
       projectId: id,

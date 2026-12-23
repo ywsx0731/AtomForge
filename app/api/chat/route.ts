@@ -87,7 +87,11 @@ export async function POST(req: Request) {
   if (latestArtifact) {
     llmMessages.push({
       role: "system",
-      content: `当前应用（版本 v${latestArtifact.version}）的完整 HTML 如下：\n\`\`\`html\n${latestArtifact.html}\n\`\`\``,
+      content: `当前应用（版本 v${latestArtifact.version}）的完整 HTML 如下：\n\`\`\`html\n${latestArtifact.html}\n\`\`\`${
+        latestArtifact.wiki
+          ? `\n\n当前的项目文档（.wiki.md，请在本次回复中同步更新它）：\n\`\`\`wiki\n${latestArtifact.wiki}\n\`\`\``
+          : ""
+      }`,
     });
   }
 
@@ -168,6 +172,7 @@ export async function POST(req: Request) {
               projectId,
               version,
               html: parsed.html,
+              wiki: parsed.wiki,
               createdAt: now,
             }),
             db.insert(messages).values({

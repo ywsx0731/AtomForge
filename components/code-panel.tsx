@@ -14,20 +14,26 @@ type Props = {
   projectId: string;
   html: string;
   version: number | null;
+  /** 智能体生成的应用文档（.wiki.md），展示为只读文件 */
+  wiki?: string | null;
   /** 有无未保存修改上报给工作台（预览页签提示条用） */
   onDirtyChange: (dirty: boolean) => void;
   /** 保存成功（产生新版本）后的回调 */
   onSaved: (version: number) => void;
 };
 
+const WIKI_PATH = ".wiki.md";
+
 /**
  * 代码面板：左侧虚拟文件树 + 右侧轻量编辑器。
  * 编辑只改本地 state，保存时把文件列表交给服务端重组为新版本。
+ * .wiki.md 是智能体生成的项目文档，只读展示、不参与保存。
  */
 export default function CodePanel({
   projectId,
   html,
   version,
+  wiki,
   onDirtyChange,
   onSaved,
 }: Props) {
@@ -53,7 +59,18 @@ export default function CodePanel({
   }, [dirty, onDirtyChange]);
 
   const active = files.find((f) => f.path === activePath) ?? files[0];
-  const lineCount = active?.content ? active.content.split("\n").length : 1;
+  const isWiki = activePath === WIKI_PATH && !!wiki;
+  const treeNodes = useMemo<FileTreeNode[]>(() => {
+    const nodes = buildTree(files);
+    return wiki
+      ? [{ type: "file", name: WIKI_PATH, path: WIKI_PATH, lines: wiki.split("\n").length }, ...nodes]
+      : nodes;
+  }, [files, wiki]);
+  const lineCount = isWiki
+    ? wiki!.split("\n").length
+    : active?.content
+      ? active.content.split("\n").length
+      : 1;
 
   function updateFile(path: string, content: string) {
     setFiles((fs) => fs.map((f) => (f.path === path ? { ...f, content } : f)));
@@ -84,7 +101,7 @@ export default function CodePanel({
       {/* 文件树 */}
       <div className="w-52 shrink-0 overflow-y-auto border-r py-2">
         <Tree
-          nodes={buildTree(files)}
+          nodes={treeNodes}
           dirty={dirty}
           activePath={activePath}
           collapsed={collapsed}
@@ -104,8 +121,13 @@ export default function CodePanel({
       <div className="flex min-w-0 flex-1 flex-col">
         <div className="flex items-center gap-2 border-b px-3 py-1.5">
           <span className="font-mono text-[11px] text-neutral-400">
-            {active?.path}
+            {isWiki ? WIKI_PATH : active?.path}
           </span>
+          {isWiki && (
+            <span className="text-[10px] text-neutral-500">
+              智能体生成的项目文档（只读）
+            </span>
+          )}
           {dirty.has(activePath) && (
             <span className="text-[10px] text-amber-400">● 未保存</span>
           )}
@@ -136,6 +158,11 @@ export default function CodePanel({
               </div>
             ))}
           </div>
+          {isWiki ? (
+            <pre className="min-h-0 flex-1 overflow-auto p-4 font-mono text-xs leading-5 whitespace-pre-wrap text-neutral-300">
+              {wiki}
+            </pre>
+          ) : (
           <textarea
             value={active?.content ?? ""}
             onChange={(e) => updateFile(activePath, e.target.value)}
@@ -162,6 +189,7 @@ export default function CodePanel({
             wrap="off"
             className="min-h-0 flex-1 resize-none bg-transparent p-3 font-mono text-xs leading-5 text-neutral-300 outline-none"
           />
+          )}
         </div>
       </div>
     </div>

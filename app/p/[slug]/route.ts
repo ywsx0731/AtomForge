@@ -33,9 +33,13 @@ export async function GET(_req: Request, { params }: Params) {
   }
 
   const badge = `<a href="${process.env.PUBLIC_BASE_URL ?? ""}/" target="_blank" rel="noopener" style="position:fixed;right:14px;bottom:14px;z-index:2147483647;background:#111827;color:#e5e7eb;font:12px/1.6 system-ui,sans-serif;padding:6px 12px;border-radius:9999px;text-decoration:none;opacity:.85;box-shadow:0 2px 8px rgba(0,0,0,.25)">⚡ Built with AtomForge</a>`;
+  // 应用文档入口：智能体生成了 .wiki.md 时，分享页上给访客一个查看文档的入口
+  const wikiBadge = current.wiki
+    ? `<a href="wiki" target="_blank" rel="noopener" style="position:fixed;right:14px;bottom:52px;z-index:2147483647;background:#111827;color:#c4b5fd;font:12px/1.6 system-ui,sans-serif;padding:6px 12px;border-radius:9999px;text-decoration:none;opacity:.85;box-shadow:0 2px 8px rgba(0,0,0,.25)">📄 项目文档</a>`
+    : "";
   const html = current.html.includes("</body>")
-    ? current.html.replace("</body>", `${badge}\n</body>`)
-    : current.html + badge;
+    ? current.html.replace("</body>", `${badge}\n${wikiBadge}\n</body>`)
+    : current.html + badge + wikiBadge;
 
   return new Response(html, {
     headers: {

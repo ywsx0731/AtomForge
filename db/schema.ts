@@ -46,6 +46,7 @@ export const artifacts = sqliteTable(
       .references(() => projects.id, { onDelete: "cascade" }),
     version: integer("version").notNull(),
     html: text("html").notNull(),
+    wiki: text("wiki"), // 智能体生成的应用文档（.wiki.md），旧版本/缺失时为 null
     createdAt: integer("created_at")
       .notNull()
       .default(sql`(unixepoch())`),
