@@ -48,6 +48,9 @@ export default function Workspace({ projectId }: Props) {
   const [publishing, setPublishing] = useState(false);
   const [copied, setCopied] = useState(false);
   const [hasUnsaved, setHasUnsaved] = useState(false);
+  // 孤儿生成：最后一条是用户消息但超过服务端 maxDuration 上限仍无结果，
+  // 说明那次生成已被服务端终止（Vercel 函数超时被杀时无法落库任何错误信息）
+  const [staleGeneration, setStaleGeneration] = useState(false);
   const startedRef = useRef(false);
   const sendingRef = useRef(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -95,25 +98,38 @@ export default function Workspace({ projectId }: Props) {
   }, [msgs.length, stream?.plan, stream?.code]);
 
   // 生成进行中检测：最后一条是用户消息且本地没有活跃流，
-  // 说明生成由刷新前的页面或其他标签页发起 —— 轮询等待结果，完成后自动展示
+  // 说明生成由刷新前的页面或其他标签页发起 —— 轮询等待结果，完成后自动展示。
+  // 超过远程生成时限仍无结果则判定为孤儿生成，停止轮询并提示重试
+  const REMOTE_GENERATION_LIMIT_SEC = 360; // 服务端 maxDuration 300s + 余量
+  const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
   const generatingRemotely =
-    !stream && msgs.length > 0 && msgs[msgs.length - 1].role === "user";
+    !stream && !staleGeneration && lastMsg?.role === "user";
 
   useEffect(() => {
     if (!generatingRemotely) return;
-    const timer = setInterval(async () => {
+    const check = async () => {
       try {
         const data = await refresh();
         const last = data.messages[data.messages.length - 1];
         if (last && last.role === "assistant") {
+          setStaleGeneration(false);
           const v = latestArtifactVersion(data.artifacts);
           setPreviewVersion(v ?? data.project.currentVersion ?? null);
           setTab("preview");
+        } else if (
+          last &&
+          Math.floor(Date.now() / 1000) - last.createdAt >
+            REMOTE_GENERATION_LIMIT_SEC
+        ) {
+          setStaleGeneration(true);
         }
       } catch {
         // 轮询失败忽略，下一轮重试
       }
-    }, 4000);
+    };
+    // 立即判一次：刷新打开孤儿生成页面时不用等第一个轮询周期
+    check();
+    const timer = setInterval(check, 4000);
     return () => clearInterval(timer);
   }, [generatingRemotely, refresh]);
 
@@ -137,6 +153,7 @@ export default function Workspace({ projectId }: Props) {
       },
     ]);
     setStream({ plan: "", code: "", writingCode: false });
+    setStaleGeneration(false);
 
     const parser = new StreamParser();
     try {
@@ -156,6 +173,7 @@ export default function Workspace({ projectId }: Props) {
       const decoder = new TextDecoder();
       let buffer = "";
       let failed: string | null = null;
+      let gotDone = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -182,10 +200,14 @@ export default function Workspace({ projectId }: Props) {
             );
           } else if (payload.type === "error") {
             failed = payload.message ?? "生成失败";
+          } else if (payload.type === "done") {
+            gotDone = true;
           }
         }
       }
       if (failed) throw new Error(failed);
+      // 流结束但没收到 done：服务端被中断（超时/重启），结果不会落库
+      if (!gotDone) throw new Error("生成中断，请重新发送需求重试");
 
       // 完成：刷新真实数据
       const data = await refresh();
@@ -369,6 +391,12 @@ export default function Workspace({ projectId }: Props) {
               </div>
             )}
 
+            {staleGeneration && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-300">
+                上一次生成未完成（服务端超时或连接中断）。请把需求重新发送一次重试；若反复失败，可试试更简短的需求描述。
+              </div>
+            )}
+
             {error && (
               <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-300">
                 {error}
@@ -494,6 +522,7 @@ export default function Workspace({ projectId }: Props) {
                 projectId={projectId}
                 html={shownArtifact.html}
                 version={shownVersion}
+                wiki={shownArtifact.wiki}
                 onDirtyChange={handleDirtyChange}
                 onSaved={handleSaved}
               />
