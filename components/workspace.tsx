@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import type { ArtifactDTO, MessageDTO, ProjectDTO } from "@/lib/types";
 import { StreamParser } from "@/lib/parse";
+import { APPROVAL_MARKER } from "@/lib/llm";
 import { buildMetaFiles } from "@/lib/meta";
 import CodePanel from "@/components/code-panel";
 
@@ -14,6 +15,8 @@ type StreamState = {
   plan: string;
   code: string;
   writingCode: boolean;
+  /** 构建阶段（方案已批准）为 true：「制定方案」步骤直接显示完成 */
+  planApproved?: boolean;
   reasoningChars?: number;
 };
 
@@ -114,9 +117,12 @@ export default function Workspace({ projectId }: Props) {
         const last = data.messages[data.messages.length - 1];
         if (last && last.role === "assistant") {
           setStaleGeneration(false);
-          const v = latestArtifactVersion(data.artifacts);
-          setPreviewVersion(v ?? data.project.currentVersion ?? null);
-          setTab("preview");
+          // 方案阶段完成（还没有任何版本）：等待用户批准，不切预览
+          if (data.artifacts.length > 0) {
+            const v = latestArtifactVersion(data.artifacts);
+            setPreviewVersion(v ?? data.project.currentVersion ?? null);
+            setTab("preview");
+          }
         } else if (
           last &&
           Math.floor(Date.now() / 1000) - last.createdAt >
@@ -134,12 +140,28 @@ export default function Workspace({ projectId }: Props) {
     return () => clearInterval(timer);
   }, [generatingRemotely, refresh]);
 
-  async function send(text: string) {
-    const content = text.trim();
+  // 等待方案确认：最后一条是无版本的方案消息，且项目还没有任何版本
+  // （从消息列表派生，刷新页面不丢卡片）
+  const pendingApproval =
+    !stream &&
+    !staleGeneration &&
+    artifacts.length === 0 &&
+    lastMsg?.role === "assistant" &&
+    lastMsg.artifactVersion == null;
+
+  /**
+   * 与 /api/chat 的流式交互（发送需求与批准方案共用）：
+   * 处理 SSE 事件，成功后刷新数据；普通生成完成会切到预览。
+   * 返回 "plan"（方案已就绪待批准）或 "done"（版本已生成）。
+   */
+  async function runChat(
+    body: Record<string, unknown>,
+    optimisticUserMsg: string,
+    planApproved = false,
+  ): Promise<"plan" | "done"> {
     // stream 是异步 state，快速连点时闭包里可能还是旧值，用 ref 同步防重
-    if (!content || stream || sendingRef.current) return;
+    if (sendingRef.current) return "done";
     sendingRef.current = true;
-    setInput("");
     setError(null);
     // 乐观插入用户消息
     setMsgs((m) => [
@@ -148,12 +170,12 @@ export default function Workspace({ projectId }: Props) {
         id: `tmp-${Date.now()}`,
         projectId,
         role: "user",
-        content,
+        content: optimisticUserMsg,
         artifactVersion: null,
         createdAt: Math.floor(Date.now() / 1000),
       },
     ]);
-    setStream({ plan: "", code: "", writingCode: false });
+    setStream({ plan: "", code: "", writingCode: false, planApproved });
     setStaleGeneration(false);
 
     const parser = new StreamParser();
@@ -161,7 +183,7 @@ export default function Workspace({ projectId }: Props) {
       const res = await fetch(`/api/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ projectId, message: content }),
+        body: JSON.stringify(body),
       });
       if (!res.ok || !res.body) {
         const data = (await res.json().catch(() => null)) as
@@ -175,6 +197,7 @@ export default function Workspace({ projectId }: Props) {
       let buffer = "";
       let failed: string | null = null;
       let gotDone = false;
+      let gotPlanReady = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -185,7 +208,7 @@ export default function Workspace({ projectId }: Props) {
         for (const evt of events) {
           if (!evt.startsWith("data: ")) continue;
           const payload = JSON.parse(evt.slice(6)) as {
-            type: "delta" | "reasoning" | "done" | "error";
+            type: "delta" | "reasoning" | "done" | "error" | "plan_ready";
             text?: string;
             chars?: number;
             version?: number;
@@ -193,7 +216,7 @@ export default function Workspace({ projectId }: Props) {
           };
           if (payload.type === "delta" && payload.text) {
             const s = parser.push(payload.text);
-            setStream({ ...s, writingCode: parser.isWritingCode });
+            setStream({ ...s, writingCode: parser.isWritingCode, planApproved });
           } else if (payload.type === "reasoning") {
             // 推理模型思考中：展示思考进度
             setStream((s) =>
@@ -203,24 +226,47 @@ export default function Workspace({ projectId }: Props) {
             failed = payload.message ?? "生成失败";
           } else if (payload.type === "done") {
             gotDone = true;
+          } else if (payload.type === "plan_ready") {
+            gotPlanReady = true;
           }
         }
       }
       if (failed) throw new Error(failed);
-      // 流结束但没收到 done：服务端被中断（超时/重启），结果不会落库
-      if (!gotDone) throw new Error("生成中断，请重新发送需求重试");
+      // 流结束但没收到 done/plan_ready：服务端被中断（超时/重启），结果不会落库
+      if (!gotDone && !gotPlanReady)
+        throw new Error("生成中断，请重新发送需求重试");
 
-      // 完成：刷新真实数据
+      // 完成：刷新真实数据（方案阶段只刷新，不切预览）
       const data = await refresh();
+      if (gotPlanReady) return "plan";
       const v = latestArtifactVersion(data.artifacts);
       setPreviewVersion(v ?? data.project.currentVersion ?? null);
       setTab("preview");
+      return "done";
     } catch (e) {
       setError(e instanceof Error ? e.message : "生成失败，请重试");
       await refresh().catch(() => {});
+      throw e instanceof Error ? e : new Error("生成失败");
     } finally {
       setStream(null);
       sendingRef.current = false;
+    }
+  }
+
+  async function send(text: string) {
+    const content = text.trim();
+    if (!content || stream || sendingRef.current) return;
+    setInput("");
+    await runChat({ projectId, message: content }, content);
+  }
+
+  /** 批准实现方案：进入构建阶段（服务端会插入一条批准标记的用户消息） */
+  async function approvePlan() {
+    if (stream || sendingRef.current) return;
+    try {
+      await runChat({ projectId, approvePlan: true }, APPROVAL_MARKER, true);
+    } catch {
+      // 错误已在 runChat 中展示
     }
   }
 
@@ -353,13 +399,47 @@ export default function Workspace({ projectId }: Props) {
                   </div>
                 </div>
               ) : (
-                <AgentMessage key={m.id} msg={m} artifacts={artifacts} />
+                <AgentMessage
+                  key={m.id}
+                  msg={m}
+                  artifacts={artifacts}
+                  pending={pendingApproval && m.id === lastMsg?.id}
+                />
               ),
+            )}
+
+            {/* 批准卡片：方案已出，等待用户确认后才开始写代码 */}
+            {pendingApproval && lastMsg && (
+              <div className="space-y-2 rounded-xl border border-violet-500/40 bg-violet-500/5 p-3">
+                <div className="flex items-center gap-2 text-xs font-medium text-violet-300">
+                  <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-violet-400" />
+                  实现方案待确认
+                </div>
+                <p className="text-xs leading-relaxed text-neutral-500">
+                  确认后智能体将按此方案生成应用；也可以直接在下方输入修改意见，智能体会重新出方案。
+                </p>
+                <div className="flex gap-2">
+                  <button
+                    onClick={approvePlan}
+                    className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white transition hover:opacity-90"
+                  >
+                    ✓ 批准并开始生成
+                  </button>
+                  <button
+                    onClick={() => send("重新制定一份实现方案")}
+                    className="rounded-lg border px-3 py-1.5 text-xs text-neutral-300 transition hover:bg-white/5"
+                  >
+                    ↻ 重新规划
+                  </button>
+                </div>
+              </div>
             )}
 
             {stream && (
               <div className="space-y-2">
-                <AgentHeader label="正在生成应用…" />
+                <AgentHeader
+                  label={stream.planApproved ? "正在生成应用…" : "正在制定实现方案…"}
+                />
                 <StepsTimeline stream={stream} />
                 {!stream.writingCode && stream.plan && (
                   <p className="text-sm leading-relaxed whitespace-pre-wrap text-neutral-300">
@@ -521,7 +601,10 @@ export default function Workspace({ projectId }: Props) {
             {stream ? (
               // 生成流式期间：实时滚动展示正在生成的代码
               <pre className="h-full overflow-auto p-4 font-mono text-xs leading-5 break-all whitespace-pre-wrap text-neutral-300">
-                {stream.code || "等待代码输出…"}
+                {stream.code ||
+                  (stream.planApproved
+                    ? "等待代码输出…"
+                    : "方案制定中，确认后开始编写代码…")}
               </pre>
             ) : shownArtifact ? (
               <CodePanel
@@ -569,7 +652,16 @@ function AgentHeader({ label }: { label: string }) {
   );
 }
 
-function AgentMessage({ msg, artifacts }: { msg: MessageDTO; artifacts: ArtifactDTO[] }) {
+function AgentMessage({
+  msg,
+  artifacts,
+  pending = false,
+}: {
+  msg: MessageDTO;
+  artifacts: ArtifactDTO[];
+  /** 无版本的方案消息且正等待用户批准 */
+  pending?: boolean;
+}) {
   const art = artifacts.find((a) => a.version === msg.artifactVersion);
   return (
     <div className="space-y-2">
@@ -577,7 +669,9 @@ function AgentMessage({ msg, artifacts }: { msg: MessageDTO; artifacts: Artifact
         label={
           msg.artifactVersion
             ? `已完成 · 版本 v${msg.artifactVersion} · 已处理 4 步`
-            : "AtomForge"
+            : pending
+              ? "实现方案（待确认）"
+              : "AtomForge"
         }
       />
       {msg.artifactVersion != null && (
@@ -610,7 +704,13 @@ function StepsTimeline({ stream }: { stream: StreamState }) {
     },
     {
       label: "制定方案",
-      state: codeStarted ? "done" : stream.plan ? "active" : "wait",
+      // 构建阶段方案已批准，直接显示完成；方案阶段按流式内容推导
+      state:
+        stream.planApproved || codeStarted
+          ? "done"
+          : stream.plan
+            ? "active"
+            : "wait",
     },
     {
       label: "编写代码",

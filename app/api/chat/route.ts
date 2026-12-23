@@ -3,16 +3,27 @@ import { nanoid } from "nanoid";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { artifacts, messages, projects } from "@/db/schema";
-import { assertLlmConfig, streamChat, SYSTEM_PROMPT } from "@/lib/llm";
+import {
+  APPROVAL_MARKER,
+  APPROVED_PLAN_INSTRUCTION,
+  assertLlmConfig,
+  streamChat,
+  PLAN_PROMPT,
+  SYSTEM_PROMPT,
+} from "@/lib/llm";
 import { parseFullResponse } from "@/lib/parse";
 
 export const maxDuration = 300;
 
 export async function POST(req: Request) {
-  const body = (await req.json()) as { projectId?: string; message?: string };
+  const body = (await req.json()) as {
+    projectId?: string;
+    message?: string;
+    approvePlan?: boolean;
+  };
   const projectId = body.projectId;
   const userText = body.message?.trim();
-  if (!projectId || !userText) {
+  if (!projectId || (!userText && !body.approvePlan)) {
     return NextResponse.json(
       { error: "projectId 与 message 不能为空" },
       { status: 400 },
@@ -46,6 +57,7 @@ export async function POST(req: Request) {
     .limit(1);
   const nowSec = Math.floor(Date.now() / 1000);
   if (
+    userText &&
     lastMsg &&
     lastMsg.role === "user" &&
     lastMsg.content === userText &&
@@ -57,12 +69,43 @@ export async function POST(req: Request) {
     );
   }
 
-  // 记录用户消息
+  const [latestArtifact] = await db
+    .select()
+    .from(artifacts)
+    .where(eq(artifacts.projectId, projectId))
+    .orderBy(desc(artifacts.version))
+    .limit(1);
+
+  // 首次生成（还没有任何版本）走两阶段：先出实现方案，用户批准后再写代码
+  const planPhase = !latestArtifact && !body.approvePlan;
+  const buildPhase = !latestArtifact && !!body.approvePlan;
+
+  let approvedPlan = "";
+  if (buildPhase) {
+    const planMsg = [
+      ...(await db
+        .select()
+        .from(messages)
+        .where(eq(messages.projectId, projectId))
+        .orderBy(asc(messages.createdAt))),
+    ]
+      .reverse()
+      .find((m) => m.role === "assistant" && m.artifactVersion == null);
+    if (!planMsg) {
+      return NextResponse.json(
+        { error: "没有待确认的实现方案，请先发送需求" },
+        { status: 400 },
+      );
+    }
+    approvedPlan = planMsg.content;
+  }
+
+  // 记录用户消息（批准动作用一条标记消息，便于刷新后区分"等待批准"与"构建中"）
   await db.insert(messages).values({
     id: nanoid(16),
     projectId,
     role: "user",
-    content: userText,
+    content: userText ?? APPROVAL_MARKER,
     createdAt: Math.floor(Date.now() / 1000),
   });
 
@@ -73,15 +116,10 @@ export async function POST(req: Request) {
     .where(eq(messages.projectId, projectId))
     .orderBy(asc(messages.createdAt));
 
-  const [latestArtifact] = await db
-    .select()
-    .from(artifacts)
-    .where(eq(artifacts.projectId, projectId))
-    .orderBy(desc(artifacts.version))
-    .limit(1);
-
   const llmMessages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
-    { role: "system", content: SYSTEM_PROMPT },
+    planPhase
+      ? { role: "system", content: PLAN_PROMPT }
+      : { role: "system", content: SYSTEM_PROMPT },
   ];
 
   if (latestArtifact) {
@@ -107,6 +145,10 @@ export async function POST(req: Request) {
           : m.content,
       });
     }
+  }
+
+  if (buildPhase) {
+    llmMessages.push({ role: "system", content: APPROVED_PLAN_INSTRUCTION });
   }
 
   // 流式转发给客户端，同时累积完整输出用于落库
@@ -154,6 +196,27 @@ export async function POST(req: Request) {
         }
 
         const parsed = parseFullResponse(full);
+
+        if (planPhase) {
+          // 方案阶段：只落一条方案消息（不产生版本），前端据此弹出批准卡片
+          const now = Math.floor(Date.now() / 1000);
+          await db.batch([
+            db.insert(messages).values({
+              id: nanoid(16),
+              projectId,
+              role: "assistant",
+              content: parsed.plan || full,
+              createdAt: now,
+            }),
+            db
+              .update(projects)
+              .set({ updatedAt: now })
+              .where(eq(projects.id, projectId)),
+          ]);
+          send({ type: "plan_ready" });
+          return;
+        }
+
         let version: number | null = null;
 
         if (parsed.html) {
@@ -179,7 +242,7 @@ export async function POST(req: Request) {
               id: nanoid(16),
               projectId,
               role: "assistant",
-              content: parsed.plan || "已生成应用",
+              content: parsed.plan || approvedPlan,
               artifactVersion: version,
               createdAt: now,
             }),

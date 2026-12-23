@@ -5,6 +5,7 @@
  */
 
 import type { VirtualFile } from "@/lib/files";
+import { APPROVAL_MARKER } from "@/lib/llm";
 import type { ArtifactDTO, MessageDTO, ProjectDTO } from "@/lib/types";
 
 export const META_DIR = ".atomforge";
@@ -34,7 +35,8 @@ function versionRows(
   let pendingReq: string | null = null;
   for (const m of msgs) {
     if (m.role === "user") {
-      pendingReq = m.content;
+      // 批准方案的标记消息不算需求，避免覆盖前面的真实需求备注
+      if (m.content !== APPROVAL_MARKER) pendingReq = m.content;
       continue;
     }
     if (m.artifactVersion == null) continue;
