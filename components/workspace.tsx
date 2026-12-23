@@ -1,13 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import CodePanel from "@/components/code-panel";
+import { APPROVAL_MARKER, ERROR_MARKER } from "@/lib/llm";
+import { buildMetaFiles } from "@/lib/meta";
+import { StreamParser, type StreamFile } from "@/lib/parse";
+import type { ArtifactDTO, MessageDTO, ProjectDTO } from "@/lib/types";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import type { ArtifactDTO, MessageDTO, ProjectDTO } from "@/lib/types";
-import { StreamParser, type StreamFile } from "@/lib/parse";
-import { APPROVAL_MARKER } from "@/lib/llm";
-import { buildMetaFiles } from "@/lib/meta";
-import CodePanel from "@/components/code-panel";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type Props = { projectId: string };
 
@@ -96,6 +96,9 @@ export default function Workspace({ projectId }: Props) {
   // 处理中行的归属令牌：立即发送插队会换掉处理中消息，旧一次生成的收尾
   // 不得把自己之后设置的新「处理中」行清掉（只有持有最新令牌的收尾才能清）
   const queueCurrentTokenRef = useRef(0);
+  // 队列拖动排序：被拖行的下标 + 当前行高亮
+  const dragQueuedIdxRef = useRef<number | null>(null);
+  const [dragOverQueuedIdx, setDragOverQueuedIdx] = useState<number | null>(null);
   // 生成结束后的「下一步建议」（label 短语，prompt 点击后填充到输入框）
   const [suggestions, setSuggestions] = useState<
     { label: string; prompt: string }[]
@@ -118,6 +121,12 @@ export default function Workspace({ projectId }: Props) {
   function setQueueBoth(list: string[]) {
     queueRef.current = list;
     setQueue(list);
+    // 不变式：队列被清空/删空后自动解除暂停 —— 否则暂停态会残留，
+    // 之后入队的消息会卡在「已暂停」不自动开始，得手动点继续
+    if (list.length === 0 && queuePausedRef.current) {
+      queuePausedRef.current = false;
+      setQueuePaused(false);
+    }
   }
 
   function setQueuePausedBoth(v: boolean) {
@@ -207,13 +216,14 @@ export default function Workspace({ projectId }: Props) {
   }, [generatingRemotely, refresh]);
 
   // 等待方案确认：最后一条是无版本的方案消息，且项目还没有任何版本
-  // （从消息列表派生，刷新页面不丢卡片）
+  // （从消息列表派生，刷新页面不丢卡片）；生成失败的落库消息不当方案渲染
   const pendingApproval =
     !stream &&
     !staleGeneration &&
     artifacts.length === 0 &&
     lastMsg?.role === "assistant" &&
-    lastMsg.artifactVersion == null;
+    lastMsg.artifactVersion == null &&
+    !lastMsg.content.startsWith(ERROR_MARKER);
 
   // 待确认方案的「概述 + 可勾选条目」（按消息 id 缓存，避免无关刷新重置勾选）
   const planOptions = useMemo(() => {
@@ -221,6 +231,20 @@ export default function Workspace({ projectId }: Props) {
     return parsePlanOptions(lastMsg.content);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingApproval, lastMsg?.id]);
+
+  // 再次进入项目 / 远程生成完成后：空闲且已有版本时拉取「下一步建议」
+  // （建议是前端临时状态，刷新就没了 —— 重新拉一次让老项目也有下一步提示）
+  const suggestingRef = useRef(false);
+  useEffect(() => {
+    if (loading || stream || generatingRemotely || pendingApproval) return;
+    if (artifacts.length === 0 || suggestions.length > 0) return;
+    if (suggestingRef.current) return;
+    suggestingRef.current = true;
+    void afterDone().finally(() => {
+      suggestingRef.current = false;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, stream, generatingRemotely, pendingApproval, artifacts.length]);
 
   // 勾选状态与补充要求：新方案出来时重置（默认全选），并重启倒计时
   const [planSelections, setPlanSelections] = useState<boolean[]>([]);
@@ -393,6 +417,8 @@ export default function Workspace({ projectId }: Props) {
     if (!content) return;
     // 生成进行中不直接发送：加入队列，当前任务结束后自动依次处理
     if (stream || sendingRef.current) {
+      // 队列为空却残留暂停态（空队列时点过暂停）：入队即恢复，新消息可自动开始
+      if (queueRef.current.length === 0 && queuePausedRef.current) setQueuePausedBoth(false);
       setQueueBoth([...queueRef.current, content]);
       setQueueOpen(true);
       setInput("");
@@ -411,6 +437,21 @@ export default function Workspace({ projectId }: Props) {
       void continueQueue();
     }
     // "plan"（等待方案批准）与 "stopped" 时暂停自动处理，队列保留
+  }
+
+  /** 孤儿生成（刷新/断连后页面一直「生成中」直到超时）：一键重发悬空的用户消息 */
+  async function resendOrphan() {
+    const content = lastMsg?.role === "user" ? lastMsg.content : null;
+    if (!content || stream || sendingRef.current) return;
+    setStaleGeneration(false);
+    setSuggestions([]);
+    try {
+      await runChat({ projectId, message: content }, content);
+    } catch {
+      return; // 失败已展示错误
+    }
+    void afterDone();
+    void continueQueue();
   }
 
   /** 队列处理：取出队首消息发送，成功完成后继续下一条；失败/暂停/等待批准时停止 */
@@ -479,6 +520,15 @@ export default function Workspace({ projectId }: Props) {
   function removeQueued(i: number) {
     if (editingIdx === i) setEditingIdx(null);
     setQueueBoth(queueRef.current.filter((_, j) => j !== i));
+  }
+
+  /** 拖动排序：把队列中 from 位置的消息移到 to 位置 */
+  function moveQueued(from: number, to: number) {
+    if (from === to) return;
+    const list = [...queueRef.current];
+    const [item] = list.splice(from, 1);
+    list.splice(to, 0, item);
+    setQueueBoth(list);
   }
 
   function clearQueue() {
@@ -893,6 +943,14 @@ export default function Workspace({ projectId }: Props) {
             {staleGeneration && (
               <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-300">
                 上一次生成未完成（已手动停止，或服务端超时/连接中断）。请把需求重新发送一次重试；若反复失败，可试试更简短的需求描述。
+                {lastMsg?.role === "user" && (
+                  <button
+                    onClick={() => void resendOrphan()}
+                    className="ml-2 rounded-md border border-amber-500/50 px-2 py-0.5 text-xs text-amber-200 transition-colors hover:bg-amber-500/20"
+                  >
+                    ↻ 重新发送该需求
+                  </button>
+                )}
               </div>
             )}
 
@@ -975,14 +1033,39 @@ export default function Workspace({ projectId }: Props) {
                     {queue.map((q, i) => (
                       <div
                         key={i}
-                        className="flex items-center gap-2 py-1 text-neutral-400"
+                        draggable={editingIdx !== i}
+                        onDragStart={(e) => {
+                          dragQueuedIdxRef.current = i;
+                          e.dataTransfer.effectAllowed = "move";
+                          e.dataTransfer.setData("text/plain", String(i));
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = "move";
+                          if (dragQueuedIdxRef.current !== null && dragQueuedIdxRef.current !== i)
+                            setDragOverQueuedIdx(i);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const from = dragQueuedIdxRef.current;
+                          if (from !== null && from !== i) moveQueued(from, i);
+                          dragQueuedIdxRef.current = null;
+                          setDragOverQueuedIdx(null);
+                        }}
+                        onDragEnd={() => {
+                          dragQueuedIdxRef.current = null;
+                          setDragOverQueuedIdx(null);
+                        }}
+                        className={`flex items-center gap-2 rounded py-1 text-neutral-400 transition-colors ${
+                          dragOverQueuedIdx === i ? "bg-violet-500/15" : ""
+                        }`}
                       >
                         {editingIdx === i ? (
                           <>
                             <span className="shrink-0 text-neutral-600">
                               {i + 1}.
                             </span>
-                            <input
+                            <textarea
                               ref={(el) => {
                                 // 聚焦并把光标定位到文本末尾（autoFocus 会停在开头）
                                 if (el) {
@@ -993,14 +1076,16 @@ export default function Workspace({ projectId }: Props) {
                               value={editText}
                               onChange={(e) => setEditText(e.target.value)}
                               onKeyDown={(e) => {
-                                if (e.key === "Enter") {
+                                // 回车保存，Shift+Enter 换行（与聊天输入框一致）
+                                if (e.key === "Enter" && !e.shiftKey) {
                                   e.preventDefault();
                                   saveEditQueued();
                                 } else if (e.key === "Escape") {
                                   setEditingIdx(null);
                                 }
                               }}
-                              className="min-w-0 flex-1 rounded border border-violet-500/50 bg-transparent px-1.5 py-0.5 text-xs text-neutral-200 outline-none"
+                              rows={Math.min(4, editText.split("\n").length)}
+                              className="min-w-0 flex-1 resize-none rounded border border-violet-500/50 bg-transparent px-1.5 py-0.5 text-xs leading-5 text-neutral-200 outline-none"
                             />
                             <button
                               onClick={saveEditQueued}
@@ -1019,6 +1104,12 @@ export default function Workspace({ projectId }: Props) {
                           </>
                         ) : (
                           <>
+                            <span
+                              className="shrink-0 cursor-grab select-none text-neutral-600 active:cursor-grabbing"
+                              title="拖动排序"
+                            >
+                              ⠿
+                            </span>
                             <span className="shrink-0 text-neutral-600">
                               {i + 1}.
                             </span>
@@ -1032,7 +1123,7 @@ export default function Workspace({ projectId }: Props) {
                             </button>
                             <button
                               onClick={() => void sendQueuedNow(i)}
-                              title="中止当前生成并立即发送这条"
+                              title="立即发送"
                               className="shrink-0 rounded px-1 text-neutral-600 hover:bg-white/10 hover:text-violet-300"
                             >
                               ⚡

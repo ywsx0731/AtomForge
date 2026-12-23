@@ -61,6 +61,9 @@ export const APPROVED_PLAN_INSTRUCTION = `上面的实现方案已经用户确�
 /** 批准方案时插入的用户标记消息（服务端与前端 meta 派生共用） */
 export const APPROVAL_MARKER = "✔ 已批准实现方案，开始生成";
 
+/** 生成失败落库的助手消息前缀（前端据此不把失败消息当「待确认方案」渲染） */
+export const ERROR_MARKER = "⚠️ 生成失败：";
+
 /** 生成结束后「下一步建议」的 prompt：输出 3 条 JSON 建议（短语标题 + 可直接发送的完整指令） */
 export const SUGGEST_PROMPT = `你是 AtomForge 的助手。根据当前应用的介绍和用户最近的要求，提出 3 个用户最可能想继续做的下一步操作。
 

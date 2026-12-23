@@ -7,6 +7,7 @@ import {
   APPROVAL_MARKER,
   APPROVED_PLAN_INSTRUCTION,
   assertLlmConfig,
+  ERROR_MARKER,
   streamChat,
   PLAN_PROMPT,
   SYSTEM_PROMPT,
@@ -196,6 +197,18 @@ export async function POST(req: Request) {
     });
   }
 
+  // 停止后重发：历史里已有方案（可能还有批准标记）但没有任何版本 —— 批准后的
+  // 生成被中止了。此时重发的消息会再次进入方案阶段，若不明确要求重新规划，
+  // 模型看到「已批准」会跳过规划直接输出代码，而 plan 阶段的输出不落版本，
+  // 代码就被当成方案文本塞进批准卡片（线上实测）
+  if (planPhase && history.some((m) => m.role === "assistant" && m.artifactVersion == null)) {
+    llmMessages.push({
+      role: "system",
+      content:
+        "注意：历史中已存在一份实现方案，但此前批准后的生成被用户中止，没有产出任何版本。用户已重新提交（可能修改过的）需求，请基于最新用户消息重新输出一份完整的实现方案（保持原格式：核心基础 + 两个可选增强条目），不要输出任何代码，也不要复述旧方案。",
+    });
+  }
+
   // 流式转发给客户端，同时累积完整输出用于落库
   const llmStream = streamChat(llmMessages);
 
@@ -356,10 +369,21 @@ export async function POST(req: Request) {
 
         send({ type: "done", version });
       } catch (e) {
-        send({
-          type: "error",
-          message: e instanceof Error ? e.message : "生成失败，请重试",
-        });
+        const msg = e instanceof Error ? e.message : "生成失败，请重试";
+        send({ type: "error", message: msg });
+        // 失败也落库：客户端可能已刷新/断开收不到 SSE 错误，若什么都不存，
+        // 页面会永远显示「正在生成中」（孤儿用户消息，线上实测）
+        try {
+          await db.insert(messages).values({
+            id: nanoid(16),
+            projectId,
+            role: "assistant",
+            content: `${ERROR_MARKER}${msg}`,
+            createdAt: Math.floor(Date.now() / 1000),
+          });
+        } catch {
+          // 落库失败忽略（SSE 错误已发出）
+        }
       } finally {
         try {
           controller.close();
