@@ -2,17 +2,16 @@
  * 虚拟文件树：把智能体生成的单文件 HTML 拆分为 index.html / css / js 展示与编辑，
  * 保存或预览时重组回完整 HTML。约束：split → assemble（无编辑）必须逐字节还原原文。
  *
- * 拆分方式：index.html 中每个被拆出的位置留一对注释标记：
- *   <!--atomforge:attrs:...--><!--atomforge:file:css/style.css-->   （attrs 为空时省略前一个）
- * 重组时按标记还原为 <style>/<script> 并原样恢复属性。
+ * 拆分方式：index.html 中每个被拆出的位置替换为真实的引用标签（与常规多文件项目
+ * 一致，代码查看时三个文件各自完整可读）：
+ *   <style…>…</style>   → <link… rel="stylesheet" href="css/style.css">
+ *   <script…>…</script> → <script… src="js/app.js"></script>
+ * 原标签的属性原样保留在引用标签上，重组时按路径定位并还原为内联标签。
  */
 
 export type VirtualFile = { path: string; content: string };
 
 export const INDEX_HTML = "index.html";
-
-const FILE_MARK = /<!--atomforge:file:([^>]+?)-->/g;
-const ATTRS_MARK = "<!--atomforge:attrs:";
 
 type Extracted = { path: string; tag: "style" | "script"; attrs: string; content: string };
 
@@ -29,7 +28,7 @@ function extractBlocks(html: string): { html: string; blocks: Extracted[] } {
       styleNo += 1;
       const path = styleNo === 1 ? "css/style.css" : `css/style-${styleNo}.css`;
       blocks.push({ path, tag: "style", attrs, content: css });
-      return `${attrs.trim() ? `<!--atomforge:attrs:${attrs}-->` : ""}<!--atomforge:file:${path}-->`;
+      return `<link${attrs} rel="stylesheet" href="${path}">`;
     },
   );
 
@@ -41,7 +40,7 @@ function extractBlocks(html: string): { html: string; blocks: Extracted[] } {
       scriptNo += 1;
       const path = scriptNo === 1 ? "js/app.js" : `js/app-${scriptNo}.js`;
       blocks.push({ path, tag: "script", attrs, content: js });
-      return `${attrs.trim() ? `<!--atomforge:attrs:${attrs}-->` : ""}<!--atomforge:file:${path}-->`;
+      return `<script${attrs} src="${path}"></script>`;
     },
   );
 
@@ -65,27 +64,24 @@ export function assembleFiles(files: VirtualFile[]): string {
   let html = index.content;
   for (const f of files) {
     if (f.path === INDEX_HTML) continue;
-    const marker = `<!--atomforge:file:${f.path}-->`;
-    const pos = html.indexOf(marker);
-    if (pos === -1) continue;
-
-    const tag = f.path.startsWith("css/") ? "style" : "script";
-    const replacement = `<${tag}${attrsBefore(html, pos)}>${f.content}</${tag}>`;
-    html = html.slice(0, pos) + replacement + html.slice(pos + marker.length);
+    const escPath = f.path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const isCss = f.path.startsWith("css/");
+    // 拆分时生成的形式是 <link{attrs} rel="stylesheet" href="path"> /
+    // <script{attrs} src="path"></script>，m[1] 即原内联标签的属性（逐字节还原）
+    const refRe = isCss
+      ? new RegExp(`<link\\b([^>]*?)\\srel="stylesheet"\\s*href="${escPath}"([^>]*)>`, "i")
+      : new RegExp(`<script\\b([^>]*?)\\ssrc="${escPath}"([^>]*)></script>`, "i");
+    const m = html.match(refRe);
+    if (!m) continue;
+    const attrs = m[1];
+    const tag = isCss ? "style" : "script";
+    const replacement = `<${tag}${attrs}>${f.content}</${tag}>`;
+    html = html.replace(refRe, replacement.replace(/\$/g, "$$$$"));
   }
-  // 未匹配的残余标记（对应文件被删除等极端情况）直接清除
-  html = html.replace(FILE_MARK, "");
-  html = html.replace(/<!--atomforge:attrs:[\s\S]*?-->/g, "");
+  // 未匹配的残余引用标签（对应文件被删除等极端情况）直接清除，避免死链接残留
+  html = html.replace(/<link\b[^>]*href="css\/[^"]*"[^>]*>/gi, "");
+  html = html.replace(/<script\b[^>]*src="js\/[^"]*"[^>]*><\/script>/gi, "");
   return html;
-}
-
-/** 取紧贴在 pos 之前的 attrs 注释内容（无则返回空串） */
-function attrsBefore(html: string, pos: number): string {
-  const a = html.lastIndexOf(ATTRS_MARK, pos - 1);
-  if (a === -1) return "";
-  const end = html.indexOf("-->", a);
-  if (end === -1 || end + 3 !== pos) return "";
-  return html.slice(a + ATTRS_MARK.length, end);
 }
 
 /** 文件树节点（目录一层嵌套，子节点必为文件） */

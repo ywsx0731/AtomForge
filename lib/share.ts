@@ -60,7 +60,7 @@ export function viewerHtml(p: ViewerPayload): string {
   .trow .lines{margin-left:auto;font-size:10px;color:#4b4b55}
   .codewrap{flex:1;min-width:0;overflow:auto;background:#0d0d11}
   .codeinner{display:flex;min-width:100%;width:max-content}
-  .gutter{position:sticky;left:0;background:#0d0d11;border-right:1px solid #1c1c22;padding:12px 8px 12px 0;text-align:right;color:#3f3f4a;font:11px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;user-select:none}
+  .gutter{position:sticky;left:0;background:#0d0d11;border-right:1px solid #1c1c22;padding:12px 8px 12px 0;text-align:right;color:#3f3f4a;font:11px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre;user-select:none}
   pre.code{margin:0;padding:12px 16px;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;color:#c9c9d1;white-space:pre}
   .rohint{font-size:11px;color:#5b5b66}
   /* 文档页签 */
