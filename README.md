@@ -4,8 +4,7 @@
 
 这是一个可运行的网页应用，通过智能体驱动的方式完成应用生成，并以可视化网页形式展示与分享。
 
-**在线访问**：https://atomforge-one.vercel.app · **源码**：（GitHub 链接，待填写）
-
+**在线访问**：https://atomforge-one.vercel.app
 ---
 
 ## 功能总览
