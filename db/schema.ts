@@ -20,6 +20,10 @@ export const projects = sqliteTable("projects", {
     .default(sql`(unixepoch())`),
   // 生成取消标记：/api/chat/stop 写入时间戳，生成循环轮询到后中止（跨 serverless 实例用 DB 传递）
   cancelAt: integer("cancel_at"),
+  // 生成进度草稿：流式期间的累积输出 JSON {t, r, at}（t=已生成文本 r=思考字数
+  // at=写入时间）。页面刷新后本地流丢失，客户端轮询此草稿继续展示生成进度；
+  // 生成结束/停止/失败/新生成开始时清空
+  progress: text("progress"),
 });
 
 export const messages = sqliteTable(

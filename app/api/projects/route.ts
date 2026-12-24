@@ -5,8 +5,16 @@ import { db } from "@/db";
 import { projects } from "@/db/schema";
 
 export async function GET() {
+  // 列表不取 progress（生成进度草稿可能很大，仪表盘用不到）
   const rows = await db
-    .select()
+    .select({
+      id: projects.id,
+      name: projects.name,
+      publishedSlug: projects.publishedSlug,
+      currentVersion: projects.currentVersion,
+      createdAt: projects.createdAt,
+      updatedAt: projects.updatedAt,
+    })
     .from(projects)
     .orderBy(desc(projects.updatedAt))
     .limit(100);

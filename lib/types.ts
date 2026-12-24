@@ -7,6 +7,8 @@ export type ProjectDTO = {
   currentVersion: number | null;
   createdAt: number;
   updatedAt: number;
+  /** 生成进度草稿（JSON 字符串 {t, r, at}）；仅在项目详情接口返回，生成中非空 */
+  progress?: string | null;
 };
 
 export type MessageDTO = {

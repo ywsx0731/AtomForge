@@ -82,6 +82,91 @@ export default function Workspace({ projectId }: Props) {
   // 孤儿生成：最后一条是用户消息但超过服务端 maxDuration 上限仍无结果，
   // 说明那次生成已被服务端终止（Vercel 函数超时被杀时无法落库任何错误信息）
   const [staleGeneration, setStaleGeneration] = useState(false);
+  // 远程生成的进度草稿流：页面刷新后本地 SSE 流丢失，轮询服务端落库的
+  // 进度草稿，并以打字机节奏回放增量，让刷新后的进度接近真实流式滚动
+  const [remoteStream, setRemoteStream] = useState<StreamState | null>(null);
+  const remoteParserRef = useRef<StreamParser | null>(null);
+  const remoteHaveRef = useRef(0); // 草稿已接收长度（含未回放的）
+  const remoteFedRef = useRef(0); // 已喂给解析器的长度
+  const remotePendingRef = useRef(""); // 待打字机回放的草稿增量
+  const remoteApprovedRef = useRef(false);
+  const remoteReasoningRef = useRef(0);
+  const remoteTyperRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  /** 打字机回放：把缓冲的草稿增量分帧喂给解析器（每 80ms 约 1/12，追平一轮 3s 草稿约 1s） */
+  const startRemoteTyper = useCallback(() => {
+    if (remoteTyperRef.current) return;
+    remoteTyperRef.current = setInterval(() => {
+      const parser = remoteParserRef.current;
+      const pending = remotePendingRef.current;
+      if (!parser || !pending) return;
+      const n = Math.max(24, Math.ceil(pending.length / 12));
+      const delta = pending.slice(0, n);
+      remotePendingRef.current = pending.slice(n);
+      remoteFedRef.current += delta.length;
+      const st = parser.push(delta);
+      setRemoteStream({
+        plan: st.plan,
+        files: st.files,
+        writingCode: st.files.length > 0,
+        planApproved: remoteApprovedRef.current,
+        reasoningChars: remoteReasoningRef.current,
+      });
+    }, 80);
+  }, []);
+
+  /** 把服务端进度草稿（累积输出 JSON {t, r, at}）接入回放缓冲，更新远程进度展示 */
+  const applyRemoteProgress = useCallback(
+    (raw: string | null | undefined, planApproved: boolean) => {
+      remoteApprovedRef.current = planApproved;
+      if (!raw) {
+        // 草稿为空（新生成刚开始/已收尾）：清掉旧进度展示
+        remoteParserRef.current = null;
+        remoteHaveRef.current = 0;
+        remoteFedRef.current = 0;
+        remotePendingRef.current = "";
+        remoteReasoningRef.current = 0;
+        setRemoteStream(null);
+        return;
+      }
+      try {
+        const draft = JSON.parse(raw) as { t?: string; r?: number; at?: number };
+        if (!draft || typeof draft.t !== "string") return;
+        // 草稿过期（生成被硬杀未来得及清理）：不展示，等 stale 判定接管
+        if (
+          draft.at &&
+          Date.now() / 1000 - draft.at > REMOTE_GENERATION_LIMIT_SEC
+        )
+          return;
+        // 草稿是累积输出：只接增量；变短说明是新一轮生成，重置回放
+        if (!remoteParserRef.current || draft.t.length < remoteHaveRef.current) {
+          remoteParserRef.current = new StreamParser();
+          remoteHaveRef.current = 0;
+          remoteFedRef.current = 0;
+          remotePendingRef.current = "";
+          setRemoteStream(null);
+        }
+        remotePendingRef.current += draft.t.slice(remoteHaveRef.current);
+        remoteHaveRef.current = draft.t.length;
+        remoteReasoningRef.current = draft.r || 0;
+        // 没有新文本（如纯思考阶段的「已思考 N 字」）：直接按当前解析状态刷新，
+        // 不等打字机（它对空缓冲不动作）
+        if (remotePendingRef.current === "" && remoteParserRef.current) {
+          const st = remoteParserRef.current.state();
+          setRemoteStream({
+            plan: st.plan,
+            files: st.files,
+            writingCode: st.files.length > 0,
+            planApproved,
+            reasoningChars: draft.r || 0,
+          });
+        }
+      } catch {
+        // 草稿格式异常忽略，下一轮重试
+      }
+    },
+    [],
+  );
   const startedRef = useRef(false);
   const sendingRef = useRef(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -106,7 +191,7 @@ export default function Workspace({ projectId }: Props) {
   const abortRef = useRef<AbortController | null>(null);
   // 用户主动停止标记：让被中止的 runChat 静默收场，不当作错误
   const stoppedRef = useRef(false);
-  // 静默停止标记：立即发送插队时中止当前生成，不显示「未完成」横幅
+  // 置位时中止当前生成不亮「未完成」横幅（⚡ 立即发送主动让位的场景）
   const stopSilentRef = useRef(false);
   // 队列消息就地编辑：正在编辑的行下标与草稿
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
@@ -174,7 +259,7 @@ export default function Workspace({ projectId }: Props) {
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [msgs.length, stream?.plan, stream?.files]);
+  }, [msgs.length, stream?.plan, stream?.files, remoteStream]);
 
   // 生成进行中检测：最后一条是用户消息且本地没有活跃流，
   // 说明生成由刷新前的页面或其他标签页发起 —— 轮询等待结果，完成后自动展示。
@@ -183,9 +268,27 @@ export default function Workspace({ projectId }: Props) {
   const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
   const generatingRemotely =
     !stream && !staleGeneration && lastMsg?.role === "user";
+  // 进行中的生成流：本地 SSE 或刷新后的远程进度回放（右侧代码页签共用）
+  const activeStream = stream ?? remoteStream;
 
   useEffect(() => {
-    if (!generatingRemotely) return;
+    if (!generatingRemotely) {
+      setRemoteStream(null);
+      remoteParserRef.current = null;
+      remoteHaveRef.current = 0;
+      remoteFedRef.current = 0;
+      remotePendingRef.current = "";
+      if (remoteTyperRef.current) {
+        clearInterval(remoteTyperRef.current);
+        remoteTyperRef.current = null;
+      }
+      return;
+    }
+    startRemoteTyper();
+    // 迭代生成（已有版本）或批准后的构建显示「正在生成应用」
+    const planApproved =
+      artifacts.length > 0 ||
+      (lastMsg?.content.startsWith(APPROVAL_MARKER) ?? false);
     const check = async () => {
       try {
         const data = await refresh();
@@ -205,19 +308,21 @@ export default function Workspace({ projectId }: Props) {
         ) {
           setStaleGeneration(true);
         }
+        applyRemoteProgress(data.project.progress, planApproved);
       } catch {
         // 轮询失败忽略，下一轮重试
       }
     };
     // 立即判一次：刷新打开孤儿生成页面时不用等第一个轮询周期
     check();
-    const timer = setInterval(check, 4000);
+    const timer = setInterval(check, 3000);
     return () => clearInterval(timer);
-  }, [generatingRemotely, refresh]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [generatingRemotely, refresh, applyRemoteProgress, startRemoteTyper]);
 
   // 等待方案确认：最后一条是无版本的方案消息，且项目还没有任何版本
   // （从消息列表派生，刷新页面不丢卡片）；生成失败的落库消息不当方案渲染
-  const pendingApproval =
+  const planPendingBase =
     !stream &&
     !staleGeneration &&
     artifacts.length === 0 &&
@@ -225,12 +330,17 @@ export default function Workspace({ projectId }: Props) {
     lastMsg.artifactVersion == null &&
     !lastMsg.content.startsWith(ERROR_MARKER);
 
-  // 待确认方案的「概述 + 可勾选条目」（按消息 id 缓存，避免无关刷新重置勾选）
+  // 待确认方案的「概述 + 可勾选条目」（按消息 id 缓存，避免无关刷新重置勾选）。
+  // 解析不出 ≥2 条勾选项（如闲聊回复被当成最后一条）不当作待确认方案，
+  // 按普通消息展示，倒计时/自动批准也一并跳过
   const planOptions = useMemo(() => {
-    if (!pendingApproval || !lastMsg) return null;
-    return parsePlanOptions(lastMsg.content);
+    if (!planPendingBase || !lastMsg) return null;
+    const parsed = parsePlanOptions(lastMsg.content);
+    return parsed.options.length >= 2 ? parsed : null;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingApproval, lastMsg?.id]);
+  }, [planPendingBase, lastMsg?.id]);
+
+  const pendingApproval = planOptions != null;
 
   // 再次进入项目 / 远程生成完成后：空闲且已有版本时拉取「下一步建议」
   // （建议是前端临时状态，刷新就没了 —— 重新拉一次让老项目也有下一步提示）
@@ -373,17 +483,21 @@ export default function Workspace({ projectId }: Props) {
         }
       }
       // 用户停止：服务端已中止且未落库，静默收场并提示可重发
+      //（⚡ 立即发送主动让位的中止不算未完成，不亮横幅）
       if (gotStopped || stoppedRef.current) {
         stoppedRef.current = false;
-        if (stopSilentRef.current) stopSilentRef.current = false;
-        else setStaleGeneration(true);
+        if (!stopSilentRef.current) setStaleGeneration(true);
+        stopSilentRef.current = false;
         await refresh().catch(() => {});
         return "stopped";
       }
       if (failed) throw new Error(failed);
-      // 流结束但没收到 done/plan_ready：服务端被中断（超时/重启），结果不会落库
-      if (!gotDone && !gotPlanReady)
+      // 流结束但没收到 done/plan_ready：服务端被中断（超时/硬杀），结果不会落库。
+      // 立即亮「重新发送」横幅（否则 lastMsg 是用户消息会让页面转圈等到超时）
+      if (!gotDone && !gotPlanReady) {
+        setStaleGeneration(true);
         throw new Error("生成中断，请重新发送需求重试");
+      }
 
       // 完成：刷新真实数据（方案阶段只刷新，不切预览）
       const data = await refresh();
@@ -397,8 +511,8 @@ export default function Workspace({ projectId }: Props) {
       if (stoppedRef.current) {
         stoppedRef.current = false;
         setError(null);
-        if (stopSilentRef.current) stopSilentRef.current = false;
-        else setStaleGeneration(true);
+        if (!stopSilentRef.current) setStaleGeneration(true);
+        stopSilentRef.current = false;
         await refresh().catch(() => {});
         return "stopped";
       }
@@ -439,9 +553,15 @@ export default function Workspace({ projectId }: Props) {
     // "plan"（等待方案批准）与 "stopped" 时暂停自动处理，队列保留
   }
 
-  /** 孤儿生成（刷新/断连后页面一直「生成中」直到超时）：一键重发悬空的用户消息 */
+  /** 孤儿生成（刷新/断连后页面一直「生成中」直到超时）：一键重发悬空的用户消息。
+   *  悬空的可能是「✔ 已批准」标记（批准后的构建被中止），此时回溯到标记之前
+   *  的真实需求原文重发，而不是把标记文本当成需求发出去 */
   async function resendOrphan() {
-    const content = lastMsg?.role === "user" ? lastMsg.content : null;
+    const content = [...msgs]
+      .reverse()
+      .find(
+        (m) => m.role === "user" && !m.content.startsWith(APPROVAL_MARKER),
+      )?.content;
     if (!content || stream || sendingRef.current) return;
     setStaleGeneration(false);
     setSuggestions([]);
@@ -590,41 +710,35 @@ export default function Workspace({ projectId }: Props) {
     }
   }
 
-  /** 立即发送队列中的某条消息：必要时静默中止当前生成，该消息插队发送 */  async function sendQueuedNow(i: number) {
+  /** 立即发送队列中的某条消息：点击后马上执行 —— 若有生成正在进行则先中止
+   *  （被中止的需求作废，其悬空消息由服务端忽略指令兜底；队列不暂停、不亮横幅），
+   *  该消息立即开始生成，完成后队列其余消息继续依次处理 */
+  async function sendQueuedNow(i: number) {
     const msg = queueRef.current[i];
     if (msg == null) return;
+    if (editingIdx === i) setEditingIdx(null);
     setQueueBoth(queueRef.current.filter((_, j) => j !== i));
     const myToken = ++queueCurrentTokenRef.current;
     setQueueCurrent(msg);
-    if (editingIdx === i) setEditingIdx(null);
-    if (stream || sendingRef.current) {
-      // 中止当前生成：服务端不落库，本地静默收场（不提示重发）
-      stoppedRef.current = true;
-      stopSilentRef.current = true;
-      try {
-        await fetch(`/api/chat/stop`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ projectId }),
-        });
-      } catch {
-        // 停止请求失败也照常本地中止
-      }
-      abortRef.current?.abort();
-      // 等旧请求完全收尾（finally 清理 sendingRef），避免两个生成互踩状态
-      for (let t = 0; t < 50 && sendingRef.current; t++) {
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      // 服务端循环最长 2s 轮询一次停止标记，多等 2.5s 确认旧循环已中止，
-      // 再发新请求（新请求开始时会清除标记，发太早旧循环会漏掉）
-      await new Promise((r) => setTimeout(r, 2500));
-    }
     setSuggestions([]);
+    if (stream || sendingRef.current) {
+      // 中止当前生成（静默：非用户停止，不算「未完成」），等它收尾后立即发起新生成
+      stopSilentRef.current = true;
+      stoppedRef.current = true;
+      void fetch(`/api/chat/stop`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId }),
+      }).catch(() => {});
+      abortRef.current?.abort();
+      const deadline = Date.now() + 5000;
+      while (sendingRef.current && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
     let result: "plan" | "done" | "stopped";
     try {
-      // discardPending：被中止的那次生成不落库，其用户消息悬空在历史末尾，
-      // 服务端需注入忽略指令，防止模型把悬空请求当作待办顺手实现
-      result = await runChat({ projectId, message: msg, discardPending: true }, msg);
+      result = await runChat({ projectId, message: msg }, msg);
     } catch {
       clearQueueCurrent(myToken);
       return;
@@ -931,12 +1045,43 @@ export default function Workspace({ projectId }: Props) {
 
             {generatingRemotely && (
               <div className="space-y-2">
-                <AgentHeader label="正在生成中…（推理模型思考较慢，完成后自动显示）" />
-                <div className="flex gap-1 px-1">
-                  <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
-                  <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
-                  <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
-                </div>
+                <AgentHeader
+                  label={
+                    remoteStream
+                      ? remoteStream.planApproved ||
+                        remoteStream.writingCode ||
+                        currentVersion != null
+                        ? "正在生成应用…"
+                        : "正在制定实现方案…"
+                      : "正在生成中…（推理模型思考较慢，完成后自动显示）"
+                  }
+                />
+                {remoteStream ? (
+                  <>
+                    <StepsTimeline stream={remoteStream} />
+                    {!remoteStream.writingCode && remoteStream.plan && (
+                      <p className="text-sm leading-relaxed whitespace-pre-wrap text-neutral-300">
+                        {remoteStream.plan}
+                      </p>
+                    )}
+                    {remoteStream.writingCode && (
+                      <StreamingCode files={remoteStream.files} />
+                    )}
+                    {!remoteStream.plan && remoteStream.files.length === 0 && (
+                      <div className="flex gap-1 px-1">
+                        <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
+                        <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
+                        <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="flex gap-1 px-1">
+                    <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
+                    <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
+                    <span className="typing-dot h-1.5 w-1.5 rounded-full bg-neutral-500" />
+                  </div>
+                )}
               </div>
             )}
 
@@ -1065,28 +1210,33 @@ export default function Workspace({ projectId }: Props) {
                             <span className="shrink-0 text-neutral-600">
                               {i + 1}.
                             </span>
-                            <textarea
-                              ref={(el) => {
-                                // 聚焦并把光标定位到文本末尾（autoFocus 会停在开头）
-                                if (el) {
-                                  el.focus();
-                                  el.setSelectionRange(el.value.length, el.value.length);
-                                }
-                              }}
-                              value={editText}
-                              onChange={(e) => setEditText(e.target.value)}
-                              onKeyDown={(e) => {
-                                // 回车保存，Shift+Enter 换行（与聊天输入框一致）
-                                if (e.key === "Enter" && !e.shiftKey) {
-                                  e.preventDefault();
-                                  saveEditQueued();
-                                } else if (e.key === "Escape") {
-                                  setEditingIdx(null);
-                                }
-                              }}
-                              rows={Math.min(4, editText.split("\n").length)}
-                              className="min-w-0 flex-1 resize-none rounded border border-violet-500/50 bg-transparent px-1.5 py-0.5 text-xs leading-5 text-neutral-200 outline-none"
-                            />
+                            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                              <textarea
+                                ref={(el) => {
+                                  // 聚焦并把光标定位到文本末尾（autoFocus 会停在开头）
+                                  if (el) {
+                                    el.focus();
+                                    el.setSelectionRange(el.value.length, el.value.length);
+                                  }
+                                }}
+                                value={editText}
+                                onChange={(e) => setEditText(e.target.value)}
+                                onKeyDown={(e) => {
+                                  // 回车保存，Shift+Enter 换行（与聊天输入框一致）
+                                  if (e.key === "Enter" && !e.shiftKey) {
+                                    e.preventDefault();
+                                    saveEditQueued();
+                                  } else if (e.key === "Escape") {
+                                    setEditingIdx(null);
+                                  }
+                                }}
+                                rows={Math.min(4, editText.split("\n").length)}
+                                className="w-full resize-none rounded border border-violet-500/50 bg-transparent px-1.5 py-0.5 text-xs leading-5 text-neutral-200 outline-none"
+                              />
+                              <span className="text-[10px] leading-3 text-neutral-600">
+                                Enter 保存 · Shift+Enter 换行 · Esc 取消
+                              </span>
+                            </div>
                             <button
                               onClick={saveEditQueued}
                               title="保存修改"
@@ -1123,7 +1273,7 @@ export default function Workspace({ projectId }: Props) {
                             </button>
                             <button
                               onClick={() => void sendQueuedNow(i)}
-                              title="立即发送"
+                              title="立即发送（中止当前生成，立即执行该消息）"
                               className="shrink-0 rounded px-1 text-neutral-600 hover:bg-white/10 hover:text-violet-300"
                             >
                               ⚡
@@ -1263,16 +1413,16 @@ export default function Workspace({ projectId }: Props) {
                   className="h-full w-full bg-white"
                 />
               ) : (
-                <EmptyPreview streaming={!!stream} />
+                <EmptyPreview streaming={!!activeStream} />
               )}
             </div>
           </div>
           <div className={`min-h-0 flex-1 ${tab === "code" ? "" : "hidden"}`}>
-            {stream ? (
-              // 生成流式期间：实时滚动展示正在编写的文件
+            {activeStream ? (
+              // 生成流式期间：实时滚动展示正在编写的文件（刷新后为远程进度回放）
               <pre className="h-full overflow-auto p-4 font-mono text-xs leading-5 break-all whitespace-pre-wrap text-neutral-300">
-                {stream.files[stream.files.length - 1]?.code ||
-                  (stream.planApproved
+                {activeStream.files[activeStream.files.length - 1]?.code ||
+                  (activeStream.planApproved
                     ? "等待代码输出…"
                     : "方案制定中，确认后开始编写代码…")}
               </pre>

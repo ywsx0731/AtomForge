@@ -26,8 +26,6 @@ export async function POST(req: Request) {
     selectedOptions?: string[];
     /** 用户批准时附加的补充要求 */
     extra?: string;
-    /** ⚡ 插队：被中止的那次生成不落库，其用户消息悬空 —— 注入忽略指令防止模型顺手实现 */
-    discardPending?: boolean;
   };
   const projectId = body.projectId;
   const userText = body.message?.trim();
@@ -185,15 +183,18 @@ export async function POST(req: Request) {
   //（此时最后两条都是 user）。不明确忽略的话，模型会把这条悬空请求当作待办，
   // 在本次回复里顺手实现（线上实测：插队消息的回复里把被丢弃的需求也做了）
   const prev = history[history.length - 2];
+  // 悬空请求忽略：历史末尾连续两条用户消息，说明前一条的生成没有产出
+  //（被停止/插队丢弃/失败或断连）。不明确忽略的话，模型会把这条悬空请求
+  // 当作待办，在本次回复里顺手实现（线上实测）。正常对话不会出现连续两条
+  // 用户消息（生成中发送会进队列），因此这里一律注入，无需前端传开关
   if (
-    body.discardPending &&
     history.length >= 2 &&
     prev?.role === "user" &&
     history[history.length - 1]?.role === "user"
   ) {
     llmMessages.push({
       role: "system",
-      content: `重要：历史末尾第二条用户消息「${prev.content.slice(0, 200)}」的生成已被用户取消（用户改为先执行最新请求）。请完全忽略那条消息的需求：不要实现、不要回答、不要提及它，只响应最后一条用户消息。`,
+      content: `重要：历史末尾第二条用户消息「${prev.content.slice(0, 200)}」的生成已被用户停止或因故未完成。请完全忽略那条消息的需求：不要实现、不要回答、不要提及它，只响应最后一条用户消息。`,
     });
   }
 
@@ -213,8 +214,8 @@ export async function POST(req: Request) {
   const llmStream = streamChat(llmMessages);
 
   // 本次生成的起始时间：cancel_at 只对「标记晚于本次开始」的停止请求生效。
-  // 不在开始时清标记 —— ⚡ 插队场景下旧实例可能还没轮询到标记，新请求若清掉
-  // 它，旧生成会漏停（改为按时间戳判定，旧标记对新生成天然失效）
+  // 不在开始时清标记 —— 停止后立刻重发的场景下旧实例可能还没轮询到标记，
+  // 新请求若清掉它，旧生成会漏停（改为按时间戳判定，旧标记对新生成天然失效）
   const startedAt = Math.floor(Date.now() / 1000);
 
   // 残留标记清理：只清久远到不可能仍有生成在读取的标记（生成最长 300s + 余量）。
@@ -226,6 +227,10 @@ export async function POST(req: Request) {
   if (residualFlag?.c && startedAt - residualFlag.c > 420) {
     await db.update(projects).set({ cancelAt: null }).where(eq(projects.id, projectId));
   }
+
+  // 新生成开始：清掉可能残留的旧进度草稿（上次生成被硬杀时来不及自己清，
+  // 不清的话刷新页面会短暂看到上一次生成的进度）
+  await db.update(projects).set({ progress: null }).where(eq(projects.id, projectId));
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
@@ -240,6 +245,39 @@ export async function POST(req: Request) {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
         } catch {
           // 客户端已断开，忽略
+        }
+      };
+
+      // 进度草稿：节流（≥3s）把累积输出落库，供刷新后的页面轮询并继续展示
+      // 生成进度（本地 SSE 流随页面刷新丢失，草稿是跨页面/跨标签页的进度来源）
+      let lastDraftAt = 0;
+      const writeDraft = async () => {
+        const nowMs = Date.now();
+        if (nowMs - lastDraftAt < 3000) return;
+        lastDraftAt = nowMs;
+        try {
+          await db
+            .update(projects)
+            .set({
+              progress: JSON.stringify({
+                t: full,
+                r: reasoningChars,
+                at: Math.floor(nowMs / 1000),
+              }),
+            })
+            .where(eq(projects.id, projectId));
+        } catch {
+          // 草稿写入失败不影响生成本体
+        }
+      };
+      const clearDraft = async () => {
+        try {
+          await db
+            .update(projects)
+            .set({ progress: null })
+            .where(eq(projects.id, projectId));
+        } catch {
+          // 收尾清理失败无碍
         }
       };
 
@@ -260,6 +298,7 @@ export async function POST(req: Request) {
                 .update(projects)
                 .set({ cancelAt: null })
                 .where(eq(projects.id, projectId));
+              await clearDraft();
               send({ type: "stopped" });
               return;
             }
@@ -267,12 +306,14 @@ export async function POST(req: Request) {
           if (chunk.type === "content") {
             full += chunk.text;
             send({ type: "delta", text: chunk.text });
+            await writeDraft();
           } else {
             // 推理模型的思考内容：不参与解析，仅向前端汇报进度（每 200 字同步一次）
             reasoningChars += chunk.text.length;
             if (reasoningChars - lastReported >= 200) {
               lastReported = reasoningChars;
               send({ type: "reasoning", chars: reasoningChars });
+              await writeDraft();
             }
             if (reasoningChars > 150_000) {
               throw new Error(
@@ -283,6 +324,7 @@ export async function POST(req: Request) {
         }
 
         if (!full.trim()) {
+          await clearDraft();
           send({ type: "error", message: "模型未返回内容，请重试或更换模型" });
           return;
         }
@@ -306,6 +348,7 @@ export async function POST(req: Request) {
               .where(eq(projects.id, projectId)),
           ]);
           send({ type: "plan_ready" });
+          await clearDraft();
           return;
         }
 
@@ -368,8 +411,10 @@ export async function POST(req: Request) {
         }
 
         send({ type: "done", version });
+        await clearDraft();
       } catch (e) {
         const msg = e instanceof Error ? e.message : "生成失败，请重试";
+        await clearDraft();
         send({ type: "error", message: msg });
         // 失败也落库：客户端可能已刷新/断开收不到 SSE 错误，若什么都不存，
         // 页面会永远显示「正在生成中」（孤儿用户消息，线上实测）
