@@ -129,7 +129,7 @@ function architectureMd(
 ## 技术形态
 
 - ${shape}；无构建、无后端
-- 预览运行在 sandbox iframe 中；存储访问（localStorage 等）均带沙箱兜底
+- 预览运行在 sandbox iframe 中；平台内置 localStorage / sessionStorage 持久化垫片，应用数据按项目隔离保存、跨刷新恢复
 - 样式以本地 CSS 文件/内联 CSS 为主，允许 Tailwind CDN；多轮迭代按文件重写（未提及的文件保持不变）+ 版本留存
 
 ## 实现方案（v${version ?? "-"})

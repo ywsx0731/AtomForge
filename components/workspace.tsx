@@ -1,6 +1,7 @@
 "use client";
 
 import CodePanel from "@/components/code-panel";
+import { withAppStorage } from "@/lib/files";
 import { APPROVAL_MARKER, ERROR_MARKER } from "@/lib/llm";
 import { buildMetaFiles } from "@/lib/meta";
 import { StreamParser, type StreamFile } from "@/lib/parse";
@@ -829,6 +830,38 @@ export default function Workspace({ projectId }: Props) {
   const shownVersion = previewVersion ?? currentVersion;
   const shownArtifact = artifacts.find((a) => a.version === shownVersion);
 
+  // 应用数据持久化：沙箱 iframe（origin 为 null）里访问 localStorage 会直接抛
+  // SecurityError，预览 HTML 注入存储垫片后数据经 postMessage 回传，按项目存进
+  // 父页面 localStorage；渲染时读出快照注入 srcDoc，刷新/切版本后自动回灌
+  const previewHtml = useMemo(() => {
+    if (!shownArtifact) return null;
+    let snapshot: Record<string, string> = {};
+    try {
+      snapshot = JSON.parse(localStorage.getItem(`af_store:${projectId}`) ?? "{}");
+    } catch {
+      /* 快照损坏按空数据处理 */
+    }
+    return withAppStorage(shownArtifact.html, {
+      ns: `p/${projectId}`,
+      mode: "bridge",
+      snapshot,
+    });
+  }, [shownArtifact, projectId]);
+
+  useEffect(() => {
+    const handler = (e: MessageEvent) => {
+      const d = e.data as { __af_store?: number; data?: unknown } | null;
+      if (!d || d.__af_store !== 1 || typeof d.data !== "object" || d.data === null) return;
+      try {
+        localStorage.setItem(`af_store:${projectId}`, JSON.stringify(d.data));
+      } catch {
+        /* 父页面存储异常不影响应用运行 */
+      }
+    };
+    window.addEventListener("message", handler);
+    return () => window.removeEventListener("message", handler);
+  }, [projectId]);
+
   // .atomforge/ 元数据从当前对话与版本派生，随消息/版本变化自动更新
   const metaFiles = useMemo(
     () => buildMetaFiles(project, msgs, artifacts),
@@ -1408,7 +1441,7 @@ export default function Workspace({ projectId }: Props) {
                 <iframe
                   key={shownVersion}
                   title="应用预览"
-                  srcDoc={shownArtifact.html}
+                  srcDoc={previewHtml ?? shownArtifact.html}
                   sandbox="allow-scripts allow-forms allow-modals allow-popups"
                   className="h-full w-full bg-white"
                 />

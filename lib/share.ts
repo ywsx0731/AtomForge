@@ -1,11 +1,12 @@
 /**
  * 公开分享页查看器（对标 atoms.dev 的 share page）：
  * 顶栏（项目名 / 版本切换 / 页签 / 全屏运行 / 创作同款）+ 沙箱 iframe 预览
+ * （预览注入 localStorage 持久化垫片，应用数据按 slug 存在查看器本地）
  * + 只读代码树（真实多文件，旧版本回退虚拟拆分 + .wiki.md）+ 渲染好的应用文档。
  * 输出自包含 HTML，全部数据以 JSON 注入，版本切换纯前端完成。
  */
 
-import type { VirtualFile } from "@/lib/files";
+import { APP_STORE_SHIM_JS, type VirtualFile } from "@/lib/files";
 
 export type ViewerVersion = {
   v: number;
@@ -102,6 +103,21 @@ export function viewerHtml(p: ViewerPayload): string {
 <script type="application/json" id="payload">${json(p)}</script>
 <script>
 var P = JSON.parse(document.getElementById("payload").textContent);
+/* 应用数据持久化：预览 iframe 是沙箱（origin 为 null），注入存储垫片后数据经
+   postMessage 回传到本页，按 slug 存进 localStorage，刷新/切版本后回灌 */
+var AF_SHIM = ${JSON.stringify(APP_STORE_SHIM_JS)};
+function storeKey() { return "af_store:p/" + P.slug; }
+function injectStore(html) {
+  var snap = {};
+  try { snap = JSON.parse(localStorage.getItem(storeKey()) || "{}"); } catch (e) {}
+  var cfg = JSON.stringify({ ns: "p/" + P.slug, mode: "bridge", snapshot: snap }).replace(/</g, "\\u003c");
+  return "<script>window.__AF_STORE_CONFIG__=" + cfg + ";" + AF_SHIM + "</" + "script>" + html;
+}
+window.addEventListener("message", function (e) {
+  var d = e.data;
+  if (!d || d.__af_store !== 1 || typeof d.data !== "object") return;
+  try { localStorage.setItem(storeKey(), JSON.stringify(d.data)); } catch (err) {}
+});
 var verIdx = 0;
 for (var i = 0; i < P.versions.length; i++) if (P.versions[i].v === P.current) verIdx = i;
 
@@ -155,7 +171,7 @@ document.querySelectorAll(".tab").forEach(function (t) {
 function cur() { return P.versions[verIdx]; }
 
 function render() {
-  frame.srcdoc = cur().html;
+  frame.srcdoc = injectStore(cur().html);
   buildTreeEl();
   if (!activePath) activePath = cur().files.length ? cur().files[0].path : null;
   showFile();

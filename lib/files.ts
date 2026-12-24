@@ -116,6 +116,96 @@ export function assemblePreview(files: VirtualFile[]): string {
 }
 
 /**
+ * 应用数据持久化垫片：预览环境（sandbox iframe / 发布页）里垫一层
+ * localStorage / sessionStorage，让生成的应用可以真实保存用户数据。
+ * - bridge 模式（沙箱 iframe，origin 为 null）：同步读从注入的快照
+ *   window.__AF_STORE_CONFIG__.snapshot，写操作防抖 postMessage 给父页面，
+ *   由父页面按项目存入自己的 localStorage，刷新/重开后回灌。
+ * - local 模式（发布 raw 页，真实 origin）：直接读写真实 localStorage，
+ *   键加 "<ns>::" 前缀按应用隔离。
+ * sessionStorage 语义上就是会话级，垫成内存对象（沙箱里真实 sessionStorage
+ * 同样不可用，垫掉可避免应用抛 SecurityError）。
+ */
+export const APP_STORE_SHIM_JS = `(function(){
+if (window.__afStoreShim) return;
+window.__afStoreShim = 1;
+var cfg = window.__AF_STORE_CONFIG__ || {};
+var ns = cfg.ns || "default";
+var mode = cfg.mode || "bridge";
+function makeStore(initial, persist) {
+  var data = {};
+  var init = initial || {};
+  for (var k in init) if (Object.prototype.hasOwnProperty.call(init, k)) data[k] = String(init[k]);
+  var store = {
+    getItem: function (k) { k = String(k); return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null; },
+    setItem: function (k, v) { data[String(k)] = String(v); persist(data); },
+    removeItem: function (k) { delete data[String(k)]; persist(data); },
+    clear: function () { data = {}; persist(data); },
+    key: function (i) { var ks = Object.keys(data); return i >= 0 && i < ks.length ? ks[i] : null; }
+  };
+  Object.defineProperty(store, "length", { get: function () { return Object.keys(data).length; } });
+  return store;
+}
+function shadow(name, store) {
+  try { Object.defineProperty(window, name, { configurable: true, get: function () { return store; } }); } catch (e) {}
+}
+var flushTimer = null;
+function bridgePersist(data) {
+  if (flushTimer) return; // data 是同一个被持续修改的对象，触发时即为最新快照
+  flushTimer = setTimeout(function () {
+    flushTimer = null;
+    try { window.parent.postMessage({ __af_store: 1, ns: ns, data: JSON.parse(JSON.stringify(data)) }, "*"); } catch (e) {}
+  }, 250);
+}
+var real = null;
+try { real = window.localStorage; } catch (e) {}
+var ls;
+if (mode === "local" && real) {
+  var pre = ns + "::";
+  var init = {};
+  try {
+    for (var i = 0; i < real.length; i++) {
+      var rk = real.key(i);
+      if (rk && rk.indexOf(pre) === 0) init[rk.slice(pre.length)] = real.getItem(rk);
+    }
+  } catch (e) {}
+  ls = makeStore(init, function (data) {
+    try {
+      var seen = {};
+      for (var k in data) { real.setItem(pre + k, data[k]); seen[pre + k] = 1; }
+      var stale = [];
+      for (var j = 0; j < real.length; j++) { var kk = real.key(j); if (kk && kk.indexOf(pre) === 0 && !seen[kk]) stale.push(kk); }
+      for (var s = 0; s < stale.length; s++) real.removeItem(stale[s]);
+    } catch (e) {}
+  });
+} else {
+  ls = makeStore(cfg.snapshot, mode === "bridge" ? bridgePersist : function () {});
+}
+var ss = makeStore({}, function () {});
+shadow("localStorage", ls);
+shadow("sessionStorage", ss);
+})();`;
+
+/** 把持久化垫片注入应用 HTML：<head> 开标签后（先于应用脚本执行），无 <head> 则置顶 */
+export function withAppStorage(
+  html: string,
+  opts: { ns: string; mode: "bridge" | "local"; snapshot?: Record<string, string> },
+): string {
+  const cfg = JSON.stringify({
+    ns: opts.ns,
+    mode: opts.mode,
+    snapshot: opts.snapshot ?? {},
+  }).replace(/</g, "\\u003c");
+  const tag = `<script>window.__AF_STORE_CONFIG__=${cfg};${APP_STORE_SHIM_JS}</script>`;
+  // 优先插在 <head> 开标签后；没有 <head> 时插到 <html> 后（不能置顶到 DOCTYPE
+  // 之前，否则文档进入怪异模式）
+  const m = html.match(/<head[^>]*>/i) ?? html.match(/<html[^>]*>/i);
+  // 用函数替换避免应用 HTML 中的 $ 序列被替换语法误解释
+  if (m) return html.replace(m[0], () => `${m[0]}${tag}`);
+  return tag + html;
+}
+
+/**
  * 项目文件路径校验：相对路径、无目录穿越、必须带扩展名。
  * 允许字母数字下划线、.、- 与 / 分隔（如 index.html、css/style.css、data/cards.json）。
  */

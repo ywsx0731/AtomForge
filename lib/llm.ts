@@ -29,7 +29,7 @@ export const SYSTEM_PROMPT = `你是 AtomForge 的应用构建智能体，负责
 - 静态资源（图片、字体、图标）只用公开 CDN 或 data URL，不要输出二进制文件。
 - 如需样式库，只允许通过 CDN 引入 Tailwind（<script src="https://cdn.tailwindcss.com"></script>）；字体、图标也须走公开 CDN。
 - 应用必须真实可用：交互逻辑完整、状态管理正确，而不是静态页面。
-- 预览环境是 sandbox iframe（无 allow-same-origin，页面 origin 为 null）：localStorage / sessionStorage / document.cookie 的任何访问都会直接抛 SecurityError，必须全部包在 try/catch 里并提供内存变量兜底（读写都要包，try/catch 只包一次访问不够，要把整个使用点包住），绝不能让存储异常中断脚本执行；另外不要依赖 Tailwind 等 CDN 样式库承载关键布局，核心样式写在 css 文件里。
+- 平台已为应用内置 localStorage / sessionStorage 的持久化垫片：直接正常使用即可（无需 try/catch 兜底），localStorage 里的数据按应用隔离保存，刷新页面、关闭后重开都会自动恢复；待办事项、计时统计、用户偏好等用户数据应存入 localStorage（值必须是字符串，对象先 JSON.stringify，读取时 JSON.parse 并做校验兜底）。document.cookie 不可用，会话内临时状态用 sessionStorage 或内存变量。另外不要依赖 Tailwind 等 CDN 样式库承载关键布局，核心样式写在 css 文件里。
 - 视觉要求：现代、精致、有设计感；合理使用配色、圆角、阴影、留白与过渡动画；做好响应式，在手机与桌面都可用。
 - 使用中文作为应用界面文案（除非用户另有要求）。
 - 修改类请求：基于系统消息中给出的当前文件，只输出需要修改的文件（每个文件都输出修改后的完整内容），未提及的文件保持不变；不要删除已有文件，保留已有功能，只做用户要求的改动（可顺带做明显的小优化）。

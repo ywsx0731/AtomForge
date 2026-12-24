@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { artifacts, projects } from "@/db/schema";
+import { withAppStorage } from "@/lib/files";
 import { notFoundHtml } from "@/lib/markdown";
 
 type Params = { params: Promise<{ slug: string }> };
@@ -34,9 +35,12 @@ export async function GET(_req: Request, { params }: Params) {
 
   const home = `${process.env.PUBLIC_BASE_URL ?? ""}/p/${slug}`;
   const badge = `<a href="${home}" target="_blank" rel="noopener" style="position:fixed;right:14px;bottom:14px;z-index:2147483647;background:#111827;color:#e5e7eb;font:12px/1.6 system-ui,sans-serif;padding:6px 12px;border-radius:9999px;text-decoration:none;opacity:.85;box-shadow:0 2px 8px rgba(0,0,0,.25)">⚡ Built with AtomForge</a>`;
-  const html = current.html.includes("</body>")
-    ? current.html.replace("</body>", `${badge}\n</body>`)
-    : current.html + badge;
+  // 全屏页是顶层文档（真实 origin），localStorage 直接可用：垫片按 slug 加前缀
+  // 隔离各应用的存储键，让生成的应用在这里也能持久化用户数据
+  const stored = withAppStorage(current.html, { ns: `p/${slug}`, mode: "local" });
+  const html = stored.includes("</body>")
+    ? stored.replace("</body>", `${badge}\n</body>`)
+    : stored + badge;
 
   return new Response(html, {
     headers: {
