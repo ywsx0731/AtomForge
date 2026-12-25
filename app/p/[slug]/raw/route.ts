@@ -35,9 +35,18 @@ export async function GET(_req: Request, { params }: Params) {
 
   const home = `${process.env.PUBLIC_BASE_URL ?? ""}/p/${slug}`;
   const badge = `<a href="${home}" target="_blank" rel="noopener" style="position:fixed;right:14px;bottom:14px;z-index:2147483647;background:#111827;color:#e5e7eb;font:12px/1.6 system-ui,sans-serif;padding:6px 12px;border-radius:9999px;text-decoration:none;opacity:.85;box-shadow:0 2px 8px rgba(0,0,0,.25)">⚡ Built with AtomForge</a>`;
-  // 全屏页是顶层文档（真实 origin），localStorage 直接可用：垫片按 slug 加前缀
-  // 隔离各应用的存储键，让生成的应用在这里也能持久化用户数据
-  const stored = withAppStorage(current.html, { ns: `p/${slug}`, mode: "local" });
+  // 全屏页数据同样统一存服务端：渲染前读出快照注入垫片，写入防抖同步回
+  // /api/app-data/<slug>（相对路径，同源无需 CORS），与工作台预览 / 分享页共享一份
+  let snapshot: Record<string, string> = {};
+  try {
+    snapshot = project.appData ? (JSON.parse(project.appData) as Record<string, string>) : {};
+  } catch {
+    snapshot = {};
+  }
+  const stored = withAppStorage(current.html, {
+    putUrl: `/api/app-data/${slug}`,
+    snapshot,
+  });
   const html = stored.includes("</body>")
     ? stored.replace("</body>", `${badge}\n</body>`)
     : stored + badge;

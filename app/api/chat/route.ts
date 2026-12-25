@@ -1,4 +1,4 @@
-import { asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
@@ -75,18 +75,49 @@ export async function POST(req: Request) {
     );
   }
 
-  const [latestArtifact] = await db
-    .select()
-    .from(artifacts)
-    .where(eq(artifacts.projectId, projectId))
-    .orderBy(desc(artifacts.version))
-    .limit(1);
+  // 迭代基准版本：跟随 currentVersion 指针（回滚到历史版本后继续修改，应基于
+  // 回滚到的版本而非版本号最高的版本）；指针缺失或指向的版本不存在时回退最新版兜底
+  let [latestArtifact] = project.currentVersion != null
+    ? await db
+        .select()
+        .from(artifacts)
+        .where(
+          and(
+            eq(artifacts.projectId, projectId),
+            eq(artifacts.version, project.currentVersion),
+          ),
+        )
+        .limit(1)
+    : [undefined];
+  if (!latestArtifact) {
+    [latestArtifact] = await db
+      .select()
+      .from(artifacts)
+      .where(eq(artifacts.projectId, projectId))
+      .orderBy(desc(artifacts.version))
+      .limit(1);
+  }
 
   // 基准文件集：真实多文件优先；旧版本（files 为 null）回退虚拟拆分。
   // 迭代合并与上下文注入共用这一份。
   const latestFiles = latestArtifact
     ? parseFilesJson(latestArtifact.files) ?? splitHtml(latestArtifact.html)
     : null;
+
+  // 回滚提示：基准不是最高版本说明用户主动回滚过——对话历史里仍保留着更高版本的
+  // 改动意图，模型容易把已撤销的改动「捡回来」，需明确告知以当前文件内容为唯一基准
+  let rollbackNote = "";
+  if (latestArtifact && project.currentVersion != null) {
+    const [maxArt] = await db
+      .select({ version: artifacts.version })
+      .from(artifacts)
+      .where(eq(artifacts.projectId, projectId))
+      .orderBy(desc(artifacts.version))
+      .limit(1);
+    if (maxArt && maxArt.version > latestArtifact.version) {
+      rollbackNote = `\n\n注意：该应用此前迭代到过 v${maxArt.version}，但用户已主动回滚到 v${latestArtifact.version}——更高版本中的改动已全部撤销。请严格以上方文件内容为唯一基准修改，不要从对话历史中恢复更高版本里的任何改动（除非用户在本次请求中明确提出）。`;
+    }
+  }
 
   // 首次生成（还没有任何版本）走两阶段：先出实现方案，用户批准后再写代码
   const planPhase = !latestArtifact && !body.approvePlan;
@@ -148,7 +179,7 @@ export async function POST(req: Request) {
         latestArtifact.wiki
           ? `\n\n当前的项目文档（.wiki.md，请在本次回复中同步更新它）：\n\`\`\`wiki\n${latestArtifact.wiki}\n\`\`\``
           : ""
-      }`,
+      }${rollbackNote}`,
     });
   }
 

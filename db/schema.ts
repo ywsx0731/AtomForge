@@ -24,6 +24,9 @@ export const projects = sqliteTable("projects", {
   // at=写入时间）。页面刷新后本地流丢失，客户端轮询此草稿继续展示生成进度；
   // 生成结束/停止/失败/新生成开始时清空
   progress: text("progress"),
+  // 应用数据沙箱：生成的应用通过 localStorage 垫片写入的用户数据（键值对 JSON，
+  // 服务端按项目落库）。工作台预览 / 分享页 / 全屏页共享同一份，刷新与换设备不丢
+  appData: text("app_data"),
 });
 
 export const messages = sqliteTable(

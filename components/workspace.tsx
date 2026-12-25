@@ -1,7 +1,6 @@
 "use client";
 
 import CodePanel from "@/components/code-panel";
-import { withAppStorage } from "@/lib/files";
 import { APPROVAL_MARKER, ERROR_MARKER } from "@/lib/llm";
 import { buildMetaFiles } from "@/lib/meta";
 import { StreamParser, type StreamFile } from "@/lib/parse";
@@ -302,12 +301,27 @@ export default function Workspace({ projectId }: Props) {
             setPreviewVersion(v ?? data.project.currentVersion ?? null);
             setTab("preview");
           }
-        } else if (
-          last &&
-          Math.floor(Date.now() / 1000) - last.createdAt >
-            REMOTE_GENERATION_LIMIT_SEC
-        ) {
-          setStaleGeneration(true);
+        } else if (last) {
+          // 孤儿加速判定：活着的服务器内生成每 3s 节流写进度草稿（内容/推理均算），
+          // 且 LLM 看门狗保证 120s 静默必被中止并落库错误——因此
+          // · progress 为空超过 150s（> 看门狗 120s + 余量）→ 生成已死
+          // · progress 草稿超过 120s 没再更新（at 停更）→ 生成中途死亡
+          // 不满足时仍按 360s 兜底（REMOTE_GENERATION_LIMIT_SEC）
+          const nowSec = Math.floor(Date.now() / 1000);
+          let stale = nowSec - last.createdAt > REMOTE_GENERATION_LIMIT_SEC;
+          if (!stale && nowSec - last.createdAt > 150) {
+            if (data.project.progress) {
+              try {
+                const draft = JSON.parse(data.project.progress) as { at?: number };
+                stale = nowSec - (draft.at ?? 0) > 120;
+              } catch {
+                stale = true;
+              }
+            } else {
+              stale = true;
+            }
+          }
+          if (stale) setStaleGeneration(true);
         }
         applyRemoteProgress(data.project.progress, planApproved);
       } catch {
@@ -829,38 +843,6 @@ export default function Workspace({ projectId }: Props) {
 
   const shownVersion = previewVersion ?? currentVersion;
   const shownArtifact = artifacts.find((a) => a.version === shownVersion);
-
-  // 应用数据持久化：沙箱 iframe（origin 为 null）里访问 localStorage 会直接抛
-  // SecurityError，预览 HTML 注入存储垫片后数据经 postMessage 回传，按项目存进
-  // 父页面 localStorage；渲染时读出快照注入 srcDoc，刷新/切版本后自动回灌
-  const previewHtml = useMemo(() => {
-    if (!shownArtifact) return null;
-    let snapshot: Record<string, string> = {};
-    try {
-      snapshot = JSON.parse(localStorage.getItem(`af_store:${projectId}`) ?? "{}");
-    } catch {
-      /* 快照损坏按空数据处理 */
-    }
-    return withAppStorage(shownArtifact.html, {
-      ns: `p/${projectId}`,
-      mode: "bridge",
-      snapshot,
-    });
-  }, [shownArtifact, projectId]);
-
-  useEffect(() => {
-    const handler = (e: MessageEvent) => {
-      const d = e.data as { __af_store?: number; data?: unknown } | null;
-      if (!d || d.__af_store !== 1 || typeof d.data !== "object" || d.data === null) return;
-      try {
-        localStorage.setItem(`af_store:${projectId}`, JSON.stringify(d.data));
-      } catch {
-        /* 父页面存储异常不影响应用运行 */
-      }
-    };
-    window.addEventListener("message", handler);
-    return () => window.removeEventListener("message", handler);
-  }, [projectId]);
 
   // .atomforge/ 元数据从当前对话与版本派生，随消息/版本变化自动更新
   const metaFiles = useMemo(
@@ -1438,10 +1420,12 @@ export default function Workspace({ projectId }: Props) {
             )}
             <div className="min-h-0 flex-1">
               {shownArtifact ? (
+                // 执行后端沙箱：预览 iframe 以真实 URL 从后端文件服务加载
+                // （/app/<id>/<版本>/index.html，垫片与数据快照由服务端注入）
                 <iframe
                   key={shownVersion}
                   title="应用预览"
-                  srcDoc={previewHtml ?? shownArtifact.html}
+                  src={`/app/${projectId}/${shownVersion}/index.html`}
                   sandbox="allow-scripts allow-forms allow-modals allow-popups"
                   className="h-full w-full bg-white"
                 />

@@ -1,4 +1,4 @@
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { artifacts, messages, projects } from "@/db/schema";
@@ -32,12 +32,24 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "项目不存在" }, { status: 404 });
   }
 
-  const [latest] = await db
-    .select()
-    .from(artifacts)
-    .where(eq(artifacts.projectId, project.id))
-    .orderBy(desc(artifacts.version))
-    .limit(1);
+  // 建议基于当前版本（跟随 currentVersion 指针，与对话迭代基准一致）
+  const [latest] = project.currentVersion != null
+    ? await db
+        .select()
+        .from(artifacts)
+        .where(
+          and(
+            eq(artifacts.projectId, project.id),
+            eq(artifacts.version, project.currentVersion),
+          ),
+        )
+        .limit(1)
+    : await db
+        .select()
+        .from(artifacts)
+        .where(eq(artifacts.projectId, project.id))
+        .orderBy(desc(artifacts.version))
+        .limit(1);
   if (!latest) {
     return NextResponse.json({ suggestions: [] });
   }

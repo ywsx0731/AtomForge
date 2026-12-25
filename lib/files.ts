@@ -116,22 +116,20 @@ export function assemblePreview(files: VirtualFile[]): string {
 }
 
 /**
- * 应用数据持久化垫片：预览环境（sandbox iframe / 发布页）里垫一层
+ * 应用数据沙箱垫片：预览环境（sandbox iframe / 发布页）里垫一层
  * localStorage / sessionStorage，让生成的应用可以真实保存用户数据。
- * - bridge 模式（沙箱 iframe，origin 为 null）：同步读从注入的快照
- *   window.__AF_STORE_CONFIG__.snapshot，写操作防抖 postMessage 给父页面，
- *   由父页面按项目存入自己的 localStorage，刷新/重开后回灌。
- * - local 模式（发布 raw 页，真实 origin）：直接读写真实 localStorage，
- *   键加 "<ns>::" 前缀按应用隔离。
+ * 数据统一同步到服务端（/api/app-data/<项目id|slug>，按项目隔离落库）：
+ * - 同步读来自注入的快照 window.__AF_STORE_CONFIG__.snapshot（渲染前由
+ *   宿主页面从服务端读出，首帧即有数据）；
+ * - 写操作防抖 PUT 回服务端，工作台预览 / 分享页 / 全屏页共享同一份，
+ *   刷新、关机、换设备都不丢。
  * sessionStorage 语义上就是会话级，垫成内存对象（沙箱里真实 sessionStorage
- * 同样不可用，垫掉可避免应用抛 SecurityError）。
+ * 不可用，垫掉可避免应用抛 SecurityError）。
  */
 export const APP_STORE_SHIM_JS = `(function(){
 if (window.__afStoreShim) return;
 window.__afStoreShim = 1;
 var cfg = window.__AF_STORE_CONFIG__ || {};
-var ns = cfg.ns || "default";
-var mode = cfg.mode || "bridge";
 function makeStore(initial, persist) {
   var data = {};
   var init = initial || {};
@@ -150,37 +148,28 @@ function shadow(name, store) {
   try { Object.defineProperty(window, name, { configurable: true, get: function () { return store; } }); } catch (e) {}
 }
 var flushTimer = null;
-function bridgePersist(data) {
-  if (flushTimer) return; // data 是同一个被持续修改的对象，触发时即为最新快照
+var inFlight = false;
+var rerun = false;
+var latestData = null;
+function serverPersist(data) {
+  if (!cfg.putUrl) return;
+  latestData = data; // 同一个被持续修改的对象，触发时即为最新快照
+  if (flushTimer) return;
   flushTimer = setTimeout(function () {
     flushTimer = null;
-    try { window.parent.postMessage({ __af_store: 1, ns: ns, data: JSON.parse(JSON.stringify(data)) }, "*"); } catch (e) {}
-  }, 250);
+    if (inFlight) { rerun = true; return; }
+    inFlight = true;
+    fetch(cfg.putUrl, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ data: JSON.parse(JSON.stringify(latestData)) })
+    }).catch(function () {}).then(function () {
+      inFlight = false;
+      if (rerun) { rerun = false; serverPersist(latestData); }
+    });
+  }, 400);
 }
-var real = null;
-try { real = window.localStorage; } catch (e) {}
-var ls;
-if (mode === "local" && real) {
-  var pre = ns + "::";
-  var init = {};
-  try {
-    for (var i = 0; i < real.length; i++) {
-      var rk = real.key(i);
-      if (rk && rk.indexOf(pre) === 0) init[rk.slice(pre.length)] = real.getItem(rk);
-    }
-  } catch (e) {}
-  ls = makeStore(init, function (data) {
-    try {
-      var seen = {};
-      for (var k in data) { real.setItem(pre + k, data[k]); seen[pre + k] = 1; }
-      var stale = [];
-      for (var j = 0; j < real.length; j++) { var kk = real.key(j); if (kk && kk.indexOf(pre) === 0 && !seen[kk]) stale.push(kk); }
-      for (var s = 0; s < stale.length; s++) real.removeItem(stale[s]);
-    } catch (e) {}
-  });
-} else {
-  ls = makeStore(cfg.snapshot, mode === "bridge" ? bridgePersist : function () {});
-}
+var ls = makeStore(cfg.snapshot, serverPersist);
 var ss = makeStore({}, function () {});
 shadow("localStorage", ls);
 shadow("sessionStorage", ss);
@@ -189,11 +178,10 @@ shadow("sessionStorage", ss);
 /** 把持久化垫片注入应用 HTML：<head> 开标签后（先于应用脚本执行），无 <head> 则置顶 */
 export function withAppStorage(
   html: string,
-  opts: { ns: string; mode: "bridge" | "local"; snapshot?: Record<string, string> },
+  opts: { putUrl: string; snapshot?: Record<string, string> },
 ): string {
   const cfg = JSON.stringify({
-    ns: opts.ns,
-    mode: opts.mode,
+    putUrl: opts.putUrl,
     snapshot: opts.snapshot ?? {},
   }).replace(/</g, "\\u003c");
   const tag = `<script>window.__AF_STORE_CONFIG__=${cfg};${APP_STORE_SHIM_JS}</script>`;

@@ -54,7 +54,6 @@ export async function GET(_req: Request, { params }: Params) {
       files.push(...metaFiles);
       return {
         v: a.version,
-        html: a.html,
         files,
         wikiHtml: a.wiki ? renderMarkdown(a.wiki) : "",
       };
